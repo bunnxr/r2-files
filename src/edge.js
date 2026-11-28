@@ -13,11 +13,14 @@
 //  details in its custom metadata). The Cache page shows that log: what was put in the cache, where,
 //  and when. Entries older than the cache lifetime (30 days) are pruned by the hourly cron.
 //
-//  Settings (Settings → Edge cache) live in .system/edge-cache.json: { on, max }. Without that file
-//  EDGE_CACHE_MAX_BYTES in src/config.js decides (0 = off).
+//  Settings (Settings → Edge cache) live in .system/edge-cache.json: { on, max, skip }. Without that file
+//  EDGE_CACHE_MAX_BYTES in src/config.js decides (0 = off). skip lists R2 folders that are never cached
+//  (folder right-click menu → Don't cache this folder); it covers their sub-folders too. Files there are
+//  served from storage, not read from the cache either, so turning a folder off takes effect at once
+//  (within the 30-second settings memo) even for copies cached before.
 // =====================================================================
-import { HttpError, validKey, isInternal } from "./util.js";
-import { store, sys } from "./storage/index.js";
+import { HttpError, validKey, validPrefix, isInternal } from "./util.js";
+import { store, sys, sameDrive } from "./storage/index.js";
 
 export const EDGE_TTL = 2592000; // 30 days; a new version of a file has a new ETag, so a new key
 export const EDGE_MAX = 512 * 1024 ** 2; // the largest object the cache holds on the Free and Pro plans
@@ -34,28 +37,51 @@ const clampMax = (v) => {
   const n = Math.floor(Number(v));
   return Number.isFinite(n) && n >= MIB ? Math.min(n, EDGE_MAX) : null;
 };
+// skip: R2 folders ("a/b/") whose files, sub-folders included, are never cached (folder right-click menu)
+const MAX_SKIP = 200;
+const okSkip = (p) => typeof p === "string" && validPrefix(p) && p !== "" && !p.startsWith(".trash/") && !isInternal(p);
+const cleanSkip = (v) => (Array.isArray(v) ? [...new Set(v.filter(okSkip))].slice(0, MAX_SKIP) : []);
+// The folder in the list that covers this path (the path itself or a parent of it), or ""
+export const skippedBy = (s, path) => (s && s.skip ? s.skip.find((p) => path.startsWith(p)) || "" : "");
 export async function edgeSettings(c, fresh) {
   if (!fresh && memo && memo.cfg === c.EDGE_CACHE_MAX_BYTES && Date.now() - memo.at < 30000) return memo.val;
-  let val = { on: c.EDGE_CACHE_MAX_BYTES > 0, max: clampMax(c.EDGE_CACHE_MAX_BYTES) || EDGE_MAX, saved: false };
+  let val = { on: c.EDGE_CACHE_MAX_BYTES > 0, max: clampMax(c.EDGE_CACHE_MAX_BYTES) || EDGE_MAX, skip: [], saved: false };
   try {
     const t = await sys(c).read(SETTINGS);
-    if (t) { const j = JSON.parse(t); val = { on: j.on !== false, max: clampMax(j.max) || val.max, saved: true }; }
+    if (t) { const j = JSON.parse(t); val = { on: j.on !== false, max: clampMax(j.max) || val.max, skip: cleanSkip(j.skip), saved: true }; }
   } catch (e) { /* no or unreadable settings: the config decides */ }
   memo = { at: Date.now(), cfg: c.EDGE_CACHE_MAX_BYTES, val };
   return val;
 }
-export async function saveEdgeSettings(c, b) {
-  const cur = await edgeSettings(c, true);
-  const next = { on: b.on !== undefined ? !!b.on : cur.on, max: b.max !== undefined ? clampMax(b.max) : cur.max };
-  if (!next.max) throw new HttpError(400, "Pick a size between 1 MB and 512 MB.");
+async function writeSettings(c, next) {
   await sys(c).write(SETTINGS, JSON.stringify(next), "application/json");
   memo = null;
   return edgeSettings(c, true);
 }
-// The size limit in bytes for this request; 0 = the cache is off
-export async function edgeLimit(c) {
+export async function saveEdgeSettings(c, b) {
+  const cur = await edgeSettings(c, true);
+  const next = { on: b.on !== undefined ? !!b.on : cur.on, max: b.max !== undefined ? clampMax(b.max) : cur.max, skip: cur.skip };
+  if (!next.max) throw new HttpError(400, "Pick a size between 1 MB and 512 MB.");
+  return writeSettings(c, next);
+}
+// Turns caching off (cache: false) or back on (cache: true) for one R2 folder and everything in it.
+// Turning it on also removes any folder inside it from the list, and the parent folder it falls under.
+export async function setFolderCache(c, prefix, cache) {
+  if (!okSkip(prefix) || !sameDrive(prefix, "")) throw new HttpError(400, "Invalid folder.");
+  const cur = await edgeSettings(c, true);
+  let skip = cur.skip.filter((p) => !p.startsWith(prefix)); // the folder itself and folders inside it
+  if (cache) skip = skip.filter((p) => !prefix.startsWith(p)); // a parent folder that covers it
+  else {
+    if (skippedBy(cur, prefix) && skippedBy(cur, prefix) !== prefix) return cur; // a parent folder already covers it
+    if (skip.length >= MAX_SKIP) throw new HttpError(400, "Up to " + MAX_SKIP + " folders can have caching turned off.");
+    skip.push(prefix);
+  }
+  return writeSettings(c, { on: cur.on, max: cur.max, skip: skip.sort() });
+}
+// The size limit in bytes for this file; 0 = not cached (the cache is off, or the file is in a folder that is never cached)
+export async function edgeLimit(c, key) {
   const s = await edgeSettings(c);
-  return s.on ? s.max : 0;
+  return s.on && !(key && skippedBy(s, key)) ? s.max : 0;
 }
 
 export const edgeKey = (c, request, key, etag) =>
@@ -143,9 +169,11 @@ async function probe(c, request, key) {
   if (head.status === 404) throw new HttpError(404, "File not found.");
   if (!head.ok) throw new HttpError(502, "Could not read the file (" + head.status + ").");
   const etag = head.headers.get("etag") || "", size = Number(head.headers.get("content-length")) || 0;
-  const limit = await edgeLimit(c);
+  const s = await edgeSettings(c), skip = skippedBy(s, key);
+  const limit = s.on && !skip ? s.max : 0;
   const base = { key, size, colo, limit, cacheable: false, cached: false };
-  if (!limit) return Object.assign(base, { reason: "The edge cache is off (Settings → Edge cache)." });
+  if (!s.on) return Object.assign(base, { reason: "The edge cache is off (Settings → Edge cache)." });
+  if (skip) return Object.assign(base, { reason: "Caching is turned off for the folder " + skip + " (right-click the folder to turn it back on)." });
   if (!c.PUBLIC_HOST) return Object.assign(base, { reason: "Shared links are off (PUBLIC_HOST is empty), so nothing is cached." });
   if (typeof caches === "undefined") return Object.assign(base, { reason: "The cache is not available here." });
   if (!etag) return Object.assign(base, { reason: "This file has no ETag, so it is never cached." });

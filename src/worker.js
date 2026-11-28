@@ -13,7 +13,7 @@ import { fetchToR2 } from "./urlfetch.js";
 import { readAuth, saveAuth, rotateIfDue } from "./upauth.js";
 import { INTERNAL_HOST, handleInternal } from "./internal.js";
 import { PREFIX as CLI_PREFIX, serveScript, handleCli } from "./cli.js";
-import { EDGE_MAX, edgeSettings, saveEdgeSettings, readEdgeLog, clearEdgeLog, pruneEdgeLog, edgeStatus, edgeWarm } from "./edge.js";
+import { EDGE_MAX, edgeSettings, saveEdgeSettings, setFolderCache, readEdgeLog, clearEdgeLog, pruneEdgeLog, edgeStatus, edgeWarm } from "./edge.js";
 
 // ---------------------------------------------------------------------
 //  Request router
@@ -241,6 +241,10 @@ async function handle(request, env, ctx) {
       return json(edgeInfo(c, request, await edgeSettings(c, true)));
     case "POST /api/edge/settings":
       return json(edgeInfo(c, request, await saveEdgeSettings(c, await readJson(request))));
+    case "POST /api/edge/folder": { // { prefix, cache: false } = never cache this folder; cache: true = cache it again
+      const b = await readJson(request);
+      return json(edgeInfo(c, request, await setFolderCache(c, b.prefix, b.cache !== false)));
+    }
     case "GET /api/edge/log":
       return json(await readEdgeLog(c, url.searchParams.get("cursor") || ""));
     case "POST /api/edge/log/clear":
@@ -253,7 +257,7 @@ async function handle(request, env, ctx) {
       return json({ error: "Not found." }, 404);
   }
 }
-const edgeInfo = (c, request, s) => ({ on: s.on, max: s.max, maxLimit: EDGE_MAX, saved: s.saved, binding: !!c.R2, sharing: !!c.PUBLIC_HOST, colo: (request.cf && request.cf.colo) || "" });
+const edgeInfo = (c, request, s) => ({ on: s.on, max: s.max, skip: s.skip || [], maxLimit: EDGE_MAX, saved: s.saved, binding: !!c.R2, sharing: !!c.PUBLIC_HOST, colo: (request.cf && request.cf.colo) || "" });
 
 export default {
   // Cron (see [triggers] in wrangler.toml). Rotation happens on the first run

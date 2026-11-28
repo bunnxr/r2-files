@@ -69,7 +69,7 @@ async function streamObject(c, request, key, { dl, view, cache, cors, edge, ctx 
   // GET and HEAD (a HEAD is answered from the cache without a body, so `curl -I` shows x-edge-cache too)
   let limit = 0;
   if (edge && ctx && (request.method === "GET" || request.method === "HEAD") && !h["if-match"] && typeof caches !== "undefined") {
-    try { limit = await edgeLimit(c); } catch (err) { limit = 0; }
+    try { limit = await edgeLimit(c, key); } catch (err) { limit = 0; } // 0 also for files in a folder that is never cached
   }
   if (limit > 0) {
     let head = null;

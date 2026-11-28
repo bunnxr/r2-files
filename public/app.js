@@ -260,7 +260,7 @@ function itemHtml(it, i) {
 // Folders are shown INSIDE the file list (#list), first, as rows / cards like the files.
 // data-f = index into S.shownFolders. Click opens it; right-click / long-press gives Open + Move to trash.
 function folderItemHtml(f, i) {
-  return '<div class="item go fitem" data-f="' + i + '"><div class="main"><input type="checkbox" class="sel" disabled tabindex="-1" aria-hidden="true" style="visibility:hidden">' + tile('folder', 20) + '<div class="nm"><b title="' + esc(f.name) + '">' + esc(f.name) + '</b><small class="sub"><span>Folder</span>' + (isPublicKey(f.key) ? '<span class="badge">Public</span>' : '') + '</small></div></div><span class="sz">—</span><span class="dt"></span><span class="nt blank"></span></div>';
+  return '<div class="item go fitem" data-f="' + i + '"><div class="main"><input type="checkbox" class="sel" disabled tabindex="-1" aria-hidden="true" style="visibility:hidden">' + tile('folder', 20) + '<div class="nm"><b title="' + esc(f.name) + '">' + esc(f.name) + '</b><small class="sub"><span>Folder</span>' + (isPublicKey(f.key) ? '<span class="badge">Public</span>' : '') + (noCacheBy(f.key) ? '<span class="badge nocache" title="Files in this folder are not kept in the edge cache">Not cached</span>' : '') + '</small></div></div><span class="sz">—</span><span class="dt"></span><span class="nt blank"></span></div>';
 }
 // ── CONNECTED DRIVES: the row of drive cards above the R2 files (Zenith, your own server). ──
 // Shown at the top level of R2 only; clicking a card opens that drive like a folder. Pieces that belong together:
@@ -319,19 +319,19 @@ function render() {
   $('#searchBar').hidden = up || ec;
   if (up || ec) {
     $('#linksSec').hidden = true; $('#filesSec').hidden = true; $('#folderSec').hidden = true;
-    $('#selbar').hidden = true; $('#trashbar').hidden = true;
+    $('#selbar').hidden = true; $('#trashbar').hidden = true; $('#nocache').hidden = true;
     if (up) renderUpAuth(); else renderCache();
     return;
   }
   const lk = S.kind === 'links';
   $('#linksSec').hidden = !lk; $('#filesSec').hidden = lk;
   $('#q').placeholder = lk ? 'Search links and file names' : 'Search the files';
-  if (lk) { $('#folderSec').hidden = true; $('#selbar').hidden = true; renderLinks(); return; }
+  if (lk) { $('#folderSec').hidden = true; $('#selbar').hidden = true; $('#nocache').hidden = true; renderLinks(); return; }
   $('#trashbar').hidden = S.kind !== 'trash';
   $('#trashText').textContent = 'Deleted files stay here for ' + BOOT.trashDays + ' days, then they are removed automatically.';
   const list = $('#list'), typeMode = !!S.kind;
   $('#filesTitle').textContent = typeMode ? KIND_TITLE[S.kind] : driveOf(S.prefix) ? 'Files on ' + where(S.prefix) : 'Files';
-  renderDrives();
+  renderDrives(); renderNoCache();
   if (S.loading) {
     let h = '';
     for (let n = 0; n < 6; n++) h += '<div class="item"><div class="main"><span class="tile sk"></span><div class="nm" style="flex:1"><b class="sk" style="height:12px;width:60%;margin-bottom:7px"></b><small class="sk" style="height:10px;width:35%"></small></div></div></div>';
@@ -1662,10 +1662,18 @@ async function ctxItem(it, x, y) {
   if (a) runFileAction(a, it);
 }
 async function ctxFolder(f, x, y) {
-  const rows = [['open', 'folder', 'Open'], '-', ['del', 'trash', driveOf(f.key) ? 'Delete permanently' : 'Move to trash', true]];
+  const rows = [['open', 'folder', 'Open']];
+  if (!driveOf(f.key) && SETS.edge) { // R2: the edge cache for shared links can be turned off per folder
+    const by = noCacheBy(f.key);
+    if (!by) rows.push(['nocache', 'cloud', 'Don’t cache this folder']);
+    else if (by === f.key) rows.push(['cache', 'cloud', 'Cache this folder again']);
+    else rows.push(['cache', 'cloud', 'Cache “' + folderName(by) + '” again']); // turned off on a parent folder
+  }
+  rows.push('-', ['del', 'trash', driveOf(f.key) ? 'Delete permanently' : 'Move to trash', true]);
   if (!driveOf(f.key)) rows.push(['purgeNow', 'trash', 'Delete permanently', true]); // R2: skip the trash
   const a = await showMenu(f.name, rows, x, y);
   if (a === 'open') go(f.key); else if (a === 'del') del(f); else if (a === 'purgeNow') deleteForever([f]);
+  else if (a === 'nocache') folderCache(f.key, false); else if (a === 'cache') folderCache(f.key, true);
 }
 async function ctxEmpty(x, y) {
   if (S.kind === 'trash') { const a = await showMenu('Trash', [['empty', 'trash', 'Empty trash', true]], x, y); if (a) emptyTrash(); return; }
@@ -2073,6 +2081,7 @@ function renderSettings() {
     h += '<div class="seg2" role="group" aria-label="Edge cache">' + seg('edge', 'on', 'On', e.on) + seg('edge', 'off', 'Off', !e.on) + '</div>';
     h += '<label class="setrow"><span>Files up to</span><select id="setMax"' + (e.on && !SETS.busy ? '' : ' disabled') + '>' + sizes.sort((a, b) => a - b).map((n) => '<option value="' + n + '"' + (n === e.max ? ' selected' : '') + '>' + fmt(n) + '</option>').join('') + '</select></label>';
     h += '<p class="sethelp">Shared files are kept in Cloudflare’s cache near each viewer, so they load fast. Changes reach every data centre within a minute.</p>';
+    if (e.skip && e.skip.length) h += '<p class="sethelp">Not cached: ' + e.skip.map((p) => '“' + esc(folderName(p)) + '”').join(', ') + ' (right-click a folder to change).</p>';
   }
   h += '<a class="setlink" href="#view=cache">' + ico('cloud', 16) + 'Open the cache log</a>';
   $('#setMenu').innerHTML = h;
@@ -2103,7 +2112,33 @@ $('#setMenu').addEventListener('change', (e) => { if (e.target.id === 'setMax') 
 document.addEventListener('mousedown', (e) => { if (!$('#setMenu').hidden && !e.target.closest('.set')) setMenu(false); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#setMenu').hidden) { setMenu(false); $('#setBtn').focus(); } });
 
+/* Folders that are never cached (Edge cache settings → skip; folder right-click menu).
+   A folder's setting covers its sub-folders, so a path is covered by the folder itself or a parent. */
+const noCacheBy = (p) => { const e = SETS.edge; return e && e.skip && !driveOf(p) ? e.skip.find((s) => p.startsWith(s)) || '' : ''; };
+const folderName = (p) => p.replace(/\/$/, '').split('/').pop();
+function renderNoCache() {
+  const by = !S.kind && S.prefix ? noCacheBy(S.prefix) : '';
+  $('#nocache').hidden = !by;
+  if (!by) return;
+  $('#nocacheText').textContent = (by === S.prefix ? 'This folder is not cached.' : 'Not cached: caching is off for “' + folderName(by) + '”, which this folder is in.') +
+    ' Shared links to files here always load from storage, never from the edge cache.';
+  $('#nocacheOn').textContent = by === S.prefix ? 'Cache it again' : 'Cache “' + folderName(by) + '” again';
+}
+async function folderCache(prefix, cache) {
+  try {
+    SETS.edge = await api('/api/edge/folder', { prefix: prefix, cache: cache }); EC.settings = SETS.edge;
+    toast(cache ? 'Files in this folder will be cached again' : '“' + folderName(prefix) + '” will not be cached. Shared links to it load from storage from now on.', 'ok');
+    render();
+  } catch (e) { toast(e.message, 'err'); }
+}
+$('#nocacheOn').onclick = () => folderCache(S.prefix, true);
+// The folder tags need the list of folders, so it is loaded at the start (not only when Settings opens)
+function loadEdgeSettings() {
+  api('/api/edge/settings').then((d) => { SETS.edge = d; if (!S.kind && d.skip && d.skip.length) render(); }).catch(() => { /* no tags; the menu option waits for Settings */ });
+}
+
 /* ---------- start ---------- */
 applyView();
 applyRoute();
 loadUsage();
+loadEdgeSettings();

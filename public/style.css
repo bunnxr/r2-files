@@ -578,3 +578,4 @@ b,strong{font-weight:600}
 [data-theme=dark] .ec-st.ok,[data-theme=dark] .ec-res.ok{color:#4ade80}
 [data-theme=dark] .ec-via.pre{color:#fbbf24}
 [data-theme=dark] .fab{box-shadow:none}
+.badge.nocache{background:var(--fill);color:var(--muted)}
