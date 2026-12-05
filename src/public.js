@@ -9,7 +9,7 @@ import { encPath } from "./sigv4.js";
 import { store } from "./storage/index.js";
 import { contentDisposition } from "./uploads.js";
 import { lookupLink, dropExpired } from "./links.js";
-import { edgeLimit, edgeKey, scheduleFill } from "./edge.js";
+import { edgeOn, serveChunked, PIECE } from "./edge.js";
 
 const enc = new TextEncoder();
 const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -44,14 +44,12 @@ export async function shareUrl(c, key, seconds) {
 const plain = (text, status) => new Response(text, { status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" } });
 
 // ---------------------------------------------------------------------
-//  Edge cache for shared files (keys, settings, filling and the cache log: src/edge.js). Without it
-//  every play, seek and download pulls every byte from the bucket. A file up to the size limit
-//  (Settings → Edge cache, else EDGE_CACHE_MAX_BYTES) is kept in the data centre's cache under a key
-//  that carries its ETag, so a changed file is a different key and never served stale. The Cache API
-//  itself answers Range (206) and If-None-Match / If-Modified-Since (304) from it. On a miss the file
-//  streams from storage as before and fills the cache in the background. The link rules (expiry,
-//  view-only checks, public folders, signed links) run in servePublic before this, on every request.
-//  Any cache error: served as before.
+//  Edge cache for shared files (pieces, filling, read-ahead and the cache log: src/edge.js). Files of
+//  every size are served from 8 MiB pieces kept in the cache of the viewer's data centre; missing
+//  pieces are read from storage in parallel and cached on the way. Keys carry the file's ETag, so a
+//  changed file is never served stale. Range (206), If-Range and If-None-Match (304) are answered here.
+//  The link rules (expiry, view-only checks, public folders, signed links) run in servePublic before
+//  this, on every request. Any cache error: served from storage as before.
 // ---------------------------------------------------------------------
 
 // Streams one file to the client. Used for public files and links, and for the same-origin /api/read.
@@ -65,36 +63,35 @@ async function streamObject(c, request, key, { dl, view, cache, cors, edge, ctx 
   else if (vmime) query["response-content-disposition"] = contentDisposition("inline", key);
   const h = {};
   for (const n of ["range", "if-none-match", "if-modified-since", "if-match", "if-range"]) { const v = request.headers.get(n); if (v) h[n] = v; }
-  let res, edgeState = "", toFill = null;
-  // GET and HEAD (a HEAD is answered from the cache without a body, so `curl -I` shows x-edge-cache too)
-  let limit = 0;
+  let res, edgeState = "";
+  // GET and HEAD of a shared file: served from the piece cache of this data centre (src/edge.js).
+  // (A HEAD gets the same headers, so `curl -I` shows x-edge-cache too.)
+  let on = false;
   if (edge && ctx && (request.method === "GET" || request.method === "HEAD") && !h["if-match"] && typeof caches !== "undefined") {
-    try { limit = await edgeLimit(c, key); } catch (err) { limit = 0; } // 0 also for files in a folder that is never cached
+    try { on = await edgeOn(c, key); } catch (err) { on = false; } // false also for files in a folder that is never cached
   }
-  if (limit > 0) {
+  if (on) {
     let head = null;
     try { head = await store(c).head(key); } catch (err) { /* served from storage below, as before */ }
     if (head && head.status === 404) return plain("Not found", 404);
     try {
       const etag = head && head.ok ? head.headers.get("etag") || "" : "";
       const size = head && head.ok ? Number(head.headers.get("content-length")) : 0;
-      if (etag && size > 0 && size <= limit) {
-        const ckey = edgeKey(c, request, key, etag);
-        const mh = new Headers();
-        for (const n of ["range", "if-none-match", "if-modified-since"]) { if (h[n]) mh.set(n, h[n]); }
-        if (h["if-range"] && h["if-range"] !== etag) mh.delete("range"); // the browser's copy is old: send it the whole file
-        const hit = await caches.default.match(new Request(ckey, { headers: mh }));
-        if (hit) {
-          res = hit; edgeState = "HIT";
-          if (request.method === "HEAD" && hit.body) hit.body.cancel().catch(() => {});
+      if (etag && size > 0) {
+        // the browser's copy is current
+        if (h["if-none-match"] && h["if-none-match"].split(",").map((s) => s.trim()).some((t) => t === "*" || t === etag)) {
+          return new Response(null, { status: 304, headers: { etag, "cache-control": cache } });
         }
-        else { edgeState = "MISS"; toFill = { ckey, etag }; }
+        // If-Range with an old version: send the whole (new) file instead of the range
+        const range = h.range && (!h["if-range"] || h["if-range"] === etag) ? h.range : "";
+        const meta = { etag, size, type: head.headers.get("content-type") || "", modified: head.headers.get("last-modified") || "" };
+        const r = await serveChunked(c, request, ctx, key, meta, range);
+        if (r) { res = r; edgeState = r.headers.get("x-edge-cache") || ""; }
       }
-    } catch (err) { res = undefined; edgeState = ""; toFill = null; }
+    } catch (err) { res = undefined; edgeState = ""; }
   }
   if (!res) {
     try { res = await store(c).get(key, { method: request.method === "HEAD" ? "HEAD" : "GET", headers: h, query }); } catch (err) { return plain("Storage is unavailable.", 502); }
-    if (toFill && res.status < 300) scheduleFill(c, ctx, request, key, toFill.ckey, toFill.etag);
   }
   if (res.status === 404) return plain("Not found", 404);
   if (res.status >= 400 && res.status !== 412 && res.status !== 416) return plain("Storage error.", 502);
@@ -196,6 +193,78 @@ function viewerPage(key, cache, guard) {
   } });
 }
 
+// ---------------------------------------------------------------------
+//  Download page for Download links opened in a browser tab: a multi-connection downloader.
+//  A browser downloads a file over ONE connection, and on a long route (India ⇄ Singapore) that one
+//  connection is the limit. This page fetches the file as PIECE-sized ranges over CONN connections at
+//  once (each range is exactly one cached piece, so every request is one cache read: src/edge.js),
+//  retries a failed piece, and saves the result:
+//    - Chrome / Edge: written straight to disk as pieces arrive (File System Access), any size;
+//    - other browsers: put together in memory and saved (up to BLOB_MAX), else a normal download.
+//  "Normal download" (?direct=1) is the plain single-connection download, also the fallback.
+// ---------------------------------------------------------------------
+const BUNNY_SVG = '<svg viewBox="2.5 2 35 35" width="56" height="56" fill="none" stroke="#8191dd" stroke-width="2.8" stroke-linecap="round" aria-hidden="true"><path d="M15 24C9 14 11 3 16 4C20 5 19 15 19 24"/><path d="M25 24C31 14 29 3 24 4C20 5 21 15 21 24"/><rect x="9" y="24" width="22" height="11" rx="5.5"/></svg>';
+const fmtSize = (n) => { const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + " " + u[i]; };
+const DOWNLOADER = "const $=(i)=>document.getElementById(i);" +
+  "const fmt=(n)=>{const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):n)+' '+u[i]};" +
+  "const tm=(s)=>!isFinite(s)||s<0?'':s<60?Math.ceil(s)+' s':s<3600?Math.floor(s/60)+' min '+Math.ceil(s%60)+' s':Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min';" +
+  "const SRC=location.pathname+'?dl=1&direct=1';" +
+  "const mobile=/iPhone|iPad|iPod|Android/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);" +
+  "const BLOB_MAX=mobile?256*1048576:1024*1048576;" +
+  "let busy=false;" +
+  "$('go').onclick=async()=>{if(busy)return;busy=true;$('go').disabled=true;" +
+  "let w=null,parts=null;" +
+  "if(window.showSaveFilePicker){try{const h=await showSaveFilePicker({suggestedName:NAME});w=await h.createWritable()}catch(e){if(e&&e.name==='AbortError'){busy=false;$('go').disabled=false;return}w=null}}" +
+  "if(!w){if(SIZE<=BLOB_MAX)parts=[];else{location.href=SRC;return}}" +
+  "const total=Math.ceil(SIZE/PIECE);let next=0,bytes=0,failed=null;const t0=performance.now(),hist=[[t0,0]];" +
+  "$('bar').hidden=false;$('go').textContent='Downloading…';" +
+  "const paint=()=>{const now=performance.now();hist.push([now,bytes]);while(hist.length>2&&now-hist[0][0]>3000)hist.shift();" +
+  "const sp=(bytes-hist[0][1])/Math.max(.001,(now-hist[0][0])/1000);" +
+  "$('fill').style.width=(bytes/SIZE*100).toFixed(1)+'%';" +
+  "$('st').textContent=fmt(bytes)+' of '+fmt(SIZE)+'  ·  '+fmt(sp)+'/s'+(sp>0&&bytes<SIZE?'  ·  '+tm((SIZE-bytes)/sp)+' left':'')};" +
+  "const timer=setInterval(paint,250);" +
+  "const one=async(i)=>{const s=i*PIECE,e=Math.min(SIZE,s+PIECE)-1,len=e-s+1;" +
+  "for(let a=1;;a++){let got=0;try{const r=await fetch(SRC,{headers:{Range:'bytes='+s+'-'+e},cache:'no-store'});" +
+  "if(r.status!==206&&!(r.status===200&&s===0&&len===SIZE))throw new Error('HTTP '+r.status);" +
+  "const rd=r.body.getReader(),buf=new Uint8Array(len);let off=0;" +
+  "for(;;){const x=await rd.read();if(x.done)break;if(off+x.value.length>len)throw new Error('too long');buf.set(x.value,off);off+=x.value.length;got+=x.value.length;bytes+=x.value.length}" +
+  "if(off!==len)throw new Error('short');return buf}" +
+  "catch(err){bytes-=got;if(a>=5)throw err;await new Promise((ok)=>setTimeout(ok,400*a*a))}}};" +
+  "const lane=async()=>{while(next<total&&!failed){const i=next++;const buf=await one(i);" +
+  "if(w)await w.write({type:'write',position:i*PIECE,data:buf});else parts[i]=buf}};" +
+  "try{await Promise.all(Array.from({length:Math.min(CONN,total)},()=>lane().catch((e)=>{failed=failed||e})));if(failed)throw failed;" +
+  "if(w)await w.close();else{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(parts,{type:TYPE||'application/octet-stream'}));a.download=NAME;document.body.appendChild(a);a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}" +
+  "clearInterval(timer);paint();const secs=Math.max(.1,(performance.now()-t0)/1000);" +
+  "$('go').textContent='Done';$('st').textContent='Saved '+fmt(SIZE)+' in '+tm(secs)+'  ·  average '+fmt(SIZE/secs)+'/s'}" +
+  "catch(err){clearInterval(timer);try{if(w)await w.abort()}catch(e){}" +
+  "$('go').textContent='Try again';$('go').disabled=false;busy=false;" +
+  "$('st').textContent='Stopped: '+(err&&err.message||err)+'. Try again, or use the normal download.'}};";
+
+function downloadPage(key, size, type) {
+  const name = key.split("/").pop();
+  const n = escHtml(name);
+  const nonce = crypto.randomUUID().replace(/-/g, "");
+  const data = "const NAME=" + JSON.stringify(name).replace(/</g, "\\u003c") + ",SIZE=" + size + ",TYPE=" + JSON.stringify(type || "").replace(/</g, "\\u003c") + ",PIECE=" + PIECE + ",CONN=8;";
+  const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>' + n + '</title><link rel="icon" type="image/svg+xml" href="' + BUNNY_ICON + '"><link rel="alternate icon" href="/favicon.ico">' +
+    '<meta name="robots" content="noindex"><meta name="theme-color" content="#050609"><style>' +
+    'html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#050609;color:#e6e9f2;font:500 15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:16px;box-sizing:border-box}' +
+    'main{width:min(440px,100%);text-align:center}h1{font-size:18px;font-weight:650;margin:14px 0 4px;word-break:break-word}.sz{margin:0 0 22px;color:#9aa3b8}' +
+    'button{width:100%;height:48px;border:0;border-radius:999px;background:#1a37c2;color:#fff;font:600 16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointer}button:disabled{opacity:.75;cursor:default}button:not(:disabled):hover{filter:brightness(1.12)}' +
+    '#bar{height:6px;border-radius:99px;background:#1c2030;margin:18px 0 10px;overflow:hidden}#fill{height:100%;width:0;background:#8191dd;transition:width .25s}' +
+    '#st{min-height:20px;margin:0;color:#9aa3b8;font-size:13px;font-variant-numeric:tabular-nums}a{display:inline-block;margin-top:18px;color:#8191dd;font-size:13px;text-decoration:none}a:hover{text-decoration:underline}' +
+    '</style><script nonce="' + nonce + '">' + TAB_TWITCH + '</script></head><body><main>' + BUNNY_SVG +
+    '<h1>' + n + '</h1><p class="sz">' + fmtSize(size) + '</p>' +
+    '<button id="go" type="button">Download</button><div id="bar" hidden><div id="fill"></div></div><p id="st"></p>' +
+    '<a href="?dl=1&amp;direct=1">Normal download</a></main>' +
+    '<script nonce="' + nonce + '">' + data + DOWNLOADER + '</script></body></html>';
+  return new Response(html, { headers: {
+    "content-type": "text/html; charset=utf-8", "cache-control": "private, no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'nonce-" + nonce + "'",
+    vary: "Sec-Fetch-Dest",
+  } });
+}
+
 // shortOnly: on LINK_HOST (bunnxr.com, reached through the shortener) only short links are served
 // ctx: the request's context; shared files use the edge cache only when it is given
 export async function servePublic(request, c, url, { shortOnly, ctx } = {}) {
@@ -235,6 +304,14 @@ export async function servePublic(request, c, url, { shortOnly, ctx } = {}) {
     if (!dl && !raw && rec.mode !== "download" && request.method === "GET" && request.headers.get("sec-fetch-dest") === "document") {
       const page = viewerPage(rec.key, cache);
       if (page) return page;
+    }
+    // A download opened in a browser tab: the multi-connection download page (downloadPage below), which
+    // fetches the file in pieces over several connections at once. ?direct=1 is the plain single download
+    // it falls back to; download tools and scripts (no Sec-Fetch-Dest: document) get the file directly.
+    if ((dl || rec.mode === "download") && !url.searchParams.has("direct") && request.method === "GET" && request.headers.get("sec-fetch-dest") === "document") {
+      let head = null;
+      try { head = await store(c).head(rec.key); } catch (e) { /* plain download below */ }
+      if (head && head.ok && Number(head.headers.get("content-length")) > 0) return downloadPage(rec.key, Number(head.headers.get("content-length")), head.headers.get("content-type") || "");
     }
     // mode "download" always downloads; "view" opens in the browser (?dl=1 still downloads); no mode = browser decides
     const res = await streamObject(c, request, rec.key, { dl: dl || rec.mode === "download", view: rec.mode === "view" || raw, cors: true, cache, edge: true, ctx });

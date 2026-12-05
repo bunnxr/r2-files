@@ -259,7 +259,7 @@ async function handle(request, env, ctx) {
     case "GET /api/edge/status":
       return json(await edgeStatus(c, request, url.searchParams.get("key") || ""));
     case "POST /api/edge/warm":
-      return json(await edgeWarm(c, request, (await readJson(request)).key));
+      { const b = await readJson(request); return json(await edgeWarm(c, request, b.key, b.from)); } // one round; the app repeats from b.next until done
     default:
       return json({ error: "Not found." }, 404);
   }

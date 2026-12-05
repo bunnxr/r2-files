@@ -1976,7 +1976,7 @@ function renderCache() {
   if (EC.error) { box.innerHTML = '<div class="empty">' + tile('file', 28) + '<h3>Could not load the cache log</h3><p>' + esc(EC.error) + '</p></div>'; return; }
   let h = '<div class="ec-info card">';
   if (s) {
-    h += '<p><b>' + (s.on ? 'On' : 'Off') + '</b>' + (s.on ? ', for shared files up to ' + fmt(s.max) : '') + (s.colo ? ' &nbsp;·&nbsp; you are on data centre <b title="Cloudflare data centre near you (airport code)">' + esc(s.colo) + '</b>' : '') + '</p>';
+    h += '<p><b>' + (s.on ? 'On' : 'Off') + '</b>' + (s.on ? ', for shared files of every size (8 MB pieces)' : '') + (s.colo ? ' &nbsp;·&nbsp; you are on data centre <b title="Cloudflare data centre near you (airport code)">' + esc(s.colo) + '</b>' : '') + '</p>';
     if (!s.sharing) h += '<p class="bad">Shared links are off (PUBLIC_HOST is empty), so nothing is cached.</p>';
   }
   h += '<p>Each shared file is copied into the cache of the Cloudflare data centre where it was opened, so the next views there skip the bucket. Cloudflare removes rarely used files by itself, so these totals are the most that can still be cached. Entries older than 30 days are removed from the log.</p></div>';
@@ -2025,33 +2025,47 @@ $('#ecBody').addEventListener('click', async (e) => {
   }
 });
 
-// A file's menu → "Edge cache…": is it cached in the data centre near me, and preload it there
+// A file's menu → "Edge cache…": how much of it is cached in the data centre near me, and preload it there.
+// Files are cached as 8 MB pieces (src/edge.js); a preload runs in rounds of about 160 MB until done.
 async function openEdge(it) {
-  openModal('<div class="dlg" role="dialog" aria-modal="true"><h2>Edge cache</h2><p>' + esc(it.key) + '</p><div class="ec-st" id="ecSt">Checking the data centre near you…</div><div class="dlg-acts"><button class="btn" data-x="close">Close</button><button class="btn primary" data-x="warm" hidden>Cache this file now</button></div></div>');
-  const st = $('#ecSt'), wb = $('[data-x=warm]', modalEl);
-  let colo = '';
+  openModal('<div class="dlg" role="dialog" aria-modal="true"><h2>Edge cache</h2><p>' + esc(it.key) + '</p><div class="ec-st" id="ecSt">Checking the data centre near you…</div><div class="meter sm" id="ecBar" hidden><i></i></div><div class="dlg-acts"><button class="btn" data-x="close">Close</button><button class="btn primary" data-x="warm" hidden>Cache this file now</button></div></div>');
+  const st = $('#ecSt'), wb = $('[data-x=warm]', modalEl), bar = $('#ecBar');
+  let colo = '', running = false;
+  const where = () => (colo ? 'data centre ' + colo : 'the data centre near you');
   const show = (d) => {
-    colo = d.colo || '';
-    const where = colo ? 'data centre ' + colo : 'the data centre near you';
+    colo = d.colo || colo;
     if (!d.cacheable) { st.className = 'ec-st'; st.textContent = 'Not cached. ' + d.reason; wb.hidden = true; return; }
-    if (d.cached) { st.className = 'ec-st ok'; st.textContent = 'Cached in ' + where + ' (' + fmt(d.size) + '). Shared links opened around here load from the cache.'; wb.hidden = true; return; }
-    st.className = 'ec-st'; st.textContent = 'Not cached in ' + where + ' yet (' + fmt(d.size) + '). It is added the first time a shared link to it is opened here, or now:'; wb.hidden = false;
+    if (d.cached) { st.className = 'ec-st ok'; st.textContent = 'Fully cached in ' + where() + ' (' + fmt(d.size) + '). Shared links opened around here load from the cache.'; wb.hidden = true; return; }
+    const part = d.cachedPieces ? (d.sampled ? 'About ' : '') + d.cachedPieces + ' of ' + d.pieces + ' pieces' : 'Not';
+    st.className = 'ec-st'; st.textContent = part + ' cached in ' + where() + ' yet (' + fmt(d.size) + '). Pieces are added as people view the file, or all at once:'; wb.hidden = false;
   };
+  const progress = (done, total) => { bar.hidden = false; $('i', bar).style.width = Math.round((done / total) * 100) + '%'; };
   modalEl.onclick = async (e) => {
     const b = e.target.closest('[data-x]');
     if (!b) return;
     if (b.dataset.x === 'close') { closeModal(); return; }
-    wb.disabled = true; wb.textContent = 'Caching…';
-    st.className = 'ec-st'; st.textContent = 'Copying the file into the cache' + (colo ? ' of ' + colo : '') + '. Big files take a while; you can close this, it keeps going.';
+    if (running) return;
+    running = true; wb.disabled = true; wb.textContent = 'Caching…';
+    st.className = 'ec-st'; st.textContent = 'Copying the file into the cache' + (colo ? ' of ' + colo : '') + '. You can close this; it keeps going.';
+    let from = 0, d = null;
     try {
-      const d = await api('/api/edge/warm', { key: it.key });
-      if (st.isConnected) show(d);
-      toast(d.already ? 'Already cached' : 'Cached in ' + (d.colo || 'your data centre'), 'ok');
+      for (;;) {
+        d = await api('/api/edge/warm', { key: it.key, from: from });
+        colo = d.colo || colo;
+        progress(d.next, d.pieces);
+        if (st.isConnected) st.textContent = 'Caching in ' + where() + ': ' + fmt(Math.min(d.size, d.next * 8 * MiB)) + ' of ' + fmt(d.size) + '…';
+        if (d.done) break;
+        if (d.next <= from) throw new Error('The cache stopped accepting pieces. Try again in a moment.');
+        from = d.next;
+      }
+      toast('Cached in ' + (colo || 'your data centre') + (d.failed ? ' (' + d.failed + ' pieces will be added when viewed)' : ''), 'ok');
+      if (st.isConnected) show(await api('/api/edge/status?key=' + encodeURIComponent(it.key)));
       if (S.kind === 'cache') loadCache(true);
     } catch (err) {
       if (st.isConnected) { st.textContent = err.message; wb.disabled = false; wb.textContent = 'Try again'; }
       else toast(err.message, 'err');
     }
+    running = false;
   };
   try { show(await api('/api/edge/status?key=' + encodeURIComponent(it.key))); }
   catch (e) { if (st.isConnected) st.textContent = e.message; }
@@ -2068,11 +2082,8 @@ function renderSettings() {
   let h = '<p class="setlbl">Edge cache for shared links</p>';
   if (!e) h += '<p class="sethelp">Loading…</p>';
   else {
-    const sizes = [32, 64, 128, 256, 512].map((mb) => mb * MiB);
-    if (sizes.indexOf(e.max) < 0) sizes.push(e.max);
     h += '<div class="seg2" role="group" aria-label="Edge cache">' + seg('edge', 'on', 'On', e.on) + seg('edge', 'off', 'Off', !e.on) + '</div>';
-    h += '<label class="setrow"><span>Files up to</span><select id="setMax"' + (e.on && !SETS.busy ? '' : ' disabled') + '>' + sizes.sort((a, b) => a - b).map((n) => '<option value="' + n + '"' + (n === e.max ? ' selected' : '') + '>' + fmt(n) + '</option>').join('') + '</select></label>';
-    h += '<p class="sethelp">Shared files are kept in Cloudflare’s cache near each viewer, so they load fast. Changes reach every data centre within a minute.</p>';
+    h += '<p class="sethelp">Shared files of every size are kept in Cloudflare’s cache near each viewer, in 8 MB pieces, so plays, seeks and downloads load fast. Changes reach every data centre within a minute.</p>';
     if (e.skip && e.skip.length) h += '<p class="sethelp">Not cached: ' + e.skip.map((p) => '“' + esc(folderName(p)) + '”').join(', ') + ' (right-click a folder to change).</p>';
   }
   h += '<a class="setlink" href="#view=cache">' + ico('cloud', 16) + 'Open the cache log</a>';

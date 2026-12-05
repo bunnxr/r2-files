@@ -1,32 +1,53 @@
 // =====================================================================
-//  Edge cache for shared files: settings, cache keys, filling, and the cache log.
+//  Edge cache for shared files: settings, the piece cache, filling, and the cache log.
 //
-//  Shared files (short links, public folders, signed links) up to a size limit are kept in
-//  Cloudflare's cache (caches.default) of each data centre, under a key that carries the file's ETag:
-//    https://PUBLIC_HOST/__edge/<encoded path>?v=<etag>
+//  Shared files (short links, public folders, signed links) of ANY size are kept in Cloudflare's cache
+//  (caches.default) of each data centre, cut into PIECE-sized pieces (8 MiB), each under a key that
+//  carries the file's ETag and the piece number:
+//    https://PUBLIC_HOST/__edge2/<encoded path>?v=<etag>&p=<n>
+//  A single cached object may be at most 512 MB on the Free plan; pieces get around that, so a 10 GB
+//  video is cached too. Every play, seek and download is assembled from pieces (serveChunked):
+//    - pieces already in this data centre come from the cache;
+//    - missing ones are read from storage PAR at a time (in parallel), sent on in order, and put in
+//      the cache in the background;
+//    - after a range request, the next READ_AHEAD pieces are cached in the background (read-ahead),
+//      so a video player's next request is already a cache hit.
+//  A changed file has a new ETag, so new keys: an old copy is never served.
+//
+//  Free plan limits shape this: 50 subrequests per request (each cache read or write counts, so one
+//  request makes at most OPS of them; pieces past that come straight from storage, uncached) and 6
+//  connections at once (PAR). An open-ended Range ("bytes=N-") is answered with at most RANGE_CAP
+//  pieces; media players simply ask for the next part. The multi-connection downloader (public.js)
+//  asks for exactly one piece per request, so every one of its requests is a single cache read.
+//
 //  One fixed origin for every host (r2.bunnxr.com, bunnxr.com, and the app itself), so a file viewed
-//  through either link host is cached once, and the app can check and preload the same entry.
-//  public.js reads from the cache; everything that writes to it is here.
+//  through either link host is cached once, and the app can check and preload the same pieces.
 //
-//  The cache cannot be listed or measured, and Cloudflare evicts rarely used files by itself. So each
-//  fill is written to a log in the bucket (.system/edge-log/, one empty object per fill with the
-//  details in its custom metadata). The Cache page shows that log: what was put in the cache, where,
-//  and when. Entries older than the cache lifetime (30 days) are pruned by the hourly cron.
+//  The cache cannot be listed or measured, and Cloudflare evicts rarely used pieces by itself. So each
+//  file's first fill (and each preload) is written to a log in the bucket (.system/edge-log/, one empty
+//  object per entry with the details in its custom metadata). The Cache page shows that log. Entries
+//  older than the cache lifetime (30 days) are pruned by the hourly cron.
 //
-//  Settings (Settings → Edge cache) live in .system/edge-cache.json: { on, max, skip }. Without that file
-//  EDGE_CACHE_MAX_BYTES in src/config.js decides (0 = off). skip lists R2 folders that are never cached
-//  (folder right-click menu → Don't cache this folder); it covers their sub-folders too. Files there are
-//  served from storage, not read from the cache either, so turning a folder off takes effect at once
-//  (within the 30-second settings memo) even for copies cached before.
+//  Settings (Settings → Edge cache) live in .system/edge-cache.json: { on, skip } (an old "max" is kept
+//  but no longer limits anything: every size is cached). Without that file EDGE_CACHE_MAX_BYTES in
+//  src/config.js decides (0 = off). skip lists R2 folders that are never cached (folder right-click
+//  menu → Don't cache this folder); it covers their sub-folders too. Files there are served from
+//  storage, not read from the cache either, so turning a folder off takes effect at once (within the
+//  30-second settings memo) even for copies cached before.
 // =====================================================================
 import { HttpError, validKey, validPrefix, isInternal } from "./util.js";
 import { store, sys, sameDrive } from "./storage/index.js";
 
-export const EDGE_TTL = 2592000; // 30 days; a new version of a file has a new ETag, so a new key
-export const EDGE_MAX = 512 * 1024 ** 2; // the largest object the cache holds on the Free and Pro plans
+export const EDGE_TTL = 2592000; // 30 days; a new version of a file has a new ETag, so new keys
+export const EDGE_MAX = 512 * 1024 ** 2; // the largest single object the cache holds on the Free and Pro plans (a piece is far smaller)
+const MIB = 1024 ** 2;
+export const PIECE = 8 * MIB;  // piece size: small enough to keep memory low, big enough for few requests
+const OPS = 40;                // cache reads + writes per request (Free plan: 50 subrequests per request)
+const PAR = 3;                 // pieces read from storage at once (a Worker may hold 6 connections)
+const RANGE_CAP = 8;           // pieces in one answer to an open-ended Range (64 MiB); players ask for more
+const READ_AHEAD = 3;          // pieces cached in the background after a range request
 const SETTINGS = ".system/edge-cache.json";
 const LOG = ".system/edge-log/";
-const MIB = 1024 ** 2;
 
 // ---------------------------------------------------------------------
 //  Settings. Read on every shared-file request, so kept in this isolate for 30 seconds:
@@ -60,8 +81,7 @@ async function writeSettings(c, next) {
 }
 export async function saveEdgeSettings(c, b) {
   const cur = await edgeSettings(c, true);
-  const next = { on: b.on !== undefined ? !!b.on : cur.on, max: b.max !== undefined ? clampMax(b.max) : cur.max, skip: cur.skip };
-  if (!next.max) throw new HttpError(400, "Pick a size between 1 MB and 512 MB.");
+  const next = { on: b.on !== undefined ? !!b.on : cur.on, max: b.max !== undefined ? clampMax(b.max) || cur.max : cur.max, skip: cur.skip };
   return writeSettings(c, next);
 }
 // Turns caching off (cache: false) or back on (cache: true) for one R2 folder and everything in it.
@@ -78,47 +98,134 @@ export async function setFolderCache(c, prefix, cache) {
   }
   return writeSettings(c, { on: cur.on, max: cur.max, skip: skip.sort() });
 }
-// The size limit in bytes for this file; 0 = not cached (the cache is off, or the file is in a folder that is never cached)
-export async function edgeLimit(c, key) {
+// Is this file cached at all? (the cache is on, and the file is not in a folder that is never cached)
+export async function edgeOn(c, key) {
   const s = await edgeSettings(c);
-  return s.on && !(key && skippedBy(s, key)) ? s.max : 0;
+  return s.on && !(key && skippedBy(s, key));
 }
 
-export const edgeKey = (c, request, key, etag) =>
-  (c.PUBLIC_HOST ? "https://" + c.PUBLIC_HOST : new URL(request.url).origin) + "/__edge/" + encodeURIComponent(key) + "?v=" + encodeURIComponent(etag);
 const coloOf = (request) => (request && request.cf && typeof request.cf.colo === "string" ? request.cf.colo : "");
+const pieceKey = (c, request, key, etag, n) =>
+  (c.PUBLIC_HOST ? "https://" + c.PUBLIC_HOST : new URL(request.url).origin) + "/__edge2/" + encodeURIComponent(key) + "?v=" + encodeURIComponent(etag) + "&p=" + n;
+const piecesOf = (size) => Math.ceil(size / PIECE);
+const pieceLen = (size, n) => Math.min(PIECE, size - n * PIECE);
+const take = (budget, n) => { if (budget.ops < n) return false; budget.ops -= n; return true; };
+const bare = (e) => String(e || "").replace(/^W\//, "");
+
+// One piece: from this data centre's cache, or from storage (then put in the cache in the background).
+// -> { buf: Uint8Array, hit: boolean }. Throws if the file changed (other ETag) or storage fails.
+async function getPiece(c, request, ctx, key, meta, n, budget, cacheIt = true) {
+  const start = n * PIECE, len = pieceLen(meta.size, n);
+  const ckey = pieceKey(c, request, key, meta.etag, n);
+  if (cacheIt && take(budget, 1)) {
+    try {
+      const hit = await caches.default.match(ckey);
+      if (hit) {
+        const buf = new Uint8Array(await hit.arrayBuffer());
+        if (buf.length === len) return { buf, hit: true };
+      }
+    } catch (e) { /* read it from storage */ }
+  }
+  const r = await store(c).get(key, { method: "GET", headers: { range: "bytes=" + start + "-" + (start + len - 1) } });
+  if (r.status !== 206 && r.status !== 200) { if (r.body) r.body.cancel().catch(() => {}); throw new Error("storage answered " + r.status); }
+  const et = r.headers.get("etag");
+  if (et && bare(et) !== bare(meta.etag)) { if (r.body) r.body.cancel().catch(() => {}); throw new Error("the file changed"); }
+  let buf = new Uint8Array(await r.arrayBuffer());
+  if (r.status === 200) buf = buf.subarray(start, start + len); // a storage that ignored the Range
+  if (buf.length !== len) throw new Error("short read");
+  if (cacheIt && take(budget, 1)) {
+    const put = caches.default.put(ckey, new Response(buf, { headers: { "content-type": "application/octet-stream", "content-length": String(len), "cache-control": "public, max-age=" + EDGE_TTL } })).catch(() => {});
+    try { ctx.waitUntil(put); } catch (e) { /* no context: the put still runs while this request lives */ }
+  }
+  return { buf, hit: false };
+}
+
+// "bytes=a-b" | "bytes=a-" | "bytes=-n" -> { start, end, open } | null (no or unusable Range) | "bad" (416)
+function parseRange(hdr, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(hdr || "").trim());
+  if (!m || (m[1] === "" && m[2] === "")) return null;
+  let start, end, open = false;
+  if (m[1] === "") { start = Math.max(0, size - Number(m[2])); end = size - 1; }
+  else { start = Number(m[1]); open = m[2] === ""; end = open ? size - 1 : Math.min(Number(m[2]), size - 1); }
+  return start <= end && start < size ? { start, end, open } : "bad";
+}
 
 // ---------------------------------------------------------------------
-//  Filling: a second, full read of the file (not tee(), which would hold the file in memory while a
-//  slow viewer downloads it), checked to be the same version, put in the cache, then logged.
-//  One fill per file per isolate at a time.
+//  Serving a file from pieces. meta: { etag, size, type, modified }. range: the Range header to honour
+//  ("" = the whole file). Returns a Response (200 / 206 / 416), or null when the first piece cannot be
+//  read (the caller then serves the file from storage as before).
 // ---------------------------------------------------------------------
-const filling = new Set();
-export async function fillEdge(c, key, ckey, etag, { colo, via }) {
-  if (filling.has(ckey)) return false;
-  filling.add(ckey);
-  try {
-    const r = await store(c).get(key, { method: "GET" });
-    if (r.status !== 200 || !r.body || (r.headers.get("etag") || "") !== etag) {
-      if (r.body) await r.body.cancel().catch(() => {});
-      return false;
-    }
-    const h = new Headers();
-    for (const n of ["content-type", "content-length", "etag", "last-modified"]) { const v = r.headers.get(n); if (v) h.set(n, v); }
-    h.set("cache-control", "public, max-age=" + EDGE_TTL);
-    await caches.default.put(ckey, new Response(r.body, { status: 200, headers: h }));
-    await logFill(c, { key, size: Number(h.get("content-length")) || 0, etag, colo, via }).catch(() => {});
-    return true;
-  } catch (e) {
-    return false; // the viewer was served already; the cache just stays empty
-  } finally {
-    filling.delete(ckey);
+const logged = new Set(); // files whose first fill was logged by this isolate
+export async function serveChunked(c, request, ctx, key, meta, range) {
+  const size = meta.size;
+  let start = 0, end = size - 1, partial = false;
+  const r = range ? parseRange(range, size) : null;
+  if (r === "bad") return new Response(null, { status: 416, headers: { "content-range": "bytes */" + size, "accept-ranges": "bytes" } });
+  if (r) {
+    ({ start, end } = r); partial = true;
+    // an open-ended range gets at most RANGE_CAP pieces, ending on a piece boundary; the player asks again
+    if (r.open) end = Math.min(end, (Math.floor(start / PIECE) + RANGE_CAP) * PIECE - 1);
   }
-}
-// After a miss: fill in the background (ctx.waitUntil), at most once per file per isolate
-export function scheduleFill(c, ctx, request, key, ckey, etag) {
-  if (filling.has(ckey)) return;
-  try { ctx.waitUntil(fillEdge(c, key, ckey, etag, { colo: coloOf(request), via: "view" })); } catch (e) { /* no fill */ }
+  const first = Math.floor(start / PIECE), last = Math.floor(end / PIECE);
+  const headers = new Headers({ "content-length": String(end - start + 1), "accept-ranges": "bytes", etag: meta.etag });
+  if (meta.type) headers.set("content-type", meta.type);
+  if (meta.modified) headers.set("last-modified", meta.modified);
+  if (partial) headers.set("content-range", "bytes " + start + "-" + end + "/" + size);
+  const budget = { ops: OPS };
+  const colo = coloOf(request);
+
+  if (request.method === "HEAD") return new Response(null, { status: partial ? 206 : 200, headers });
+
+  // Pieces in flight: up to PAR read ahead of the one being sent, so storage reads overlap
+  const inflight = new Map();
+  let next = first;
+  const launch = () => {
+    while (inflight.size < PAR && next <= last) {
+      const n = next++;
+      const p = getPiece(c, request, ctx, key, meta, n, budget);
+      p.catch(() => {}); // handled where it is awaited
+      inflight.set(n, p);
+    }
+  };
+  launch();
+  let firstPiece;
+  try { firstPiece = await inflight.get(first); } catch (e) { inflight.clear(); return null; }
+  inflight.delete(first);
+  headers.set("x-edge-cache", firstPiece.hit ? "HIT" : "MISS");
+  if (!firstPiece.hit && first === 0 && !logged.has(key + meta.etag)) {
+    logged.add(key + meta.etag);
+    try { ctx.waitUntil(logFill(c, { key, size, etag: meta.etag, colo, via: "view" }).catch(() => {})); } catch (e) { /* no log */ }
+  }
+
+  let current = first, pending = firstPiece;
+  const slice = (n, buf) => buf.subarray(n === first ? start - n * PIECE : 0, n === last ? end - n * PIECE + 1 : buf.length);
+  const body = new ReadableStream({
+    async pull(ctl) {
+      try {
+        if (current > last) { ctl.close(); return; }
+        const piece = pending || (await inflight.get(current));
+        pending = null;
+        inflight.delete(current);
+        ctl.enqueue(slice(current, piece.buf));
+        current++;
+        launch();
+        if (current > last) ctl.close();
+      } catch (e) { ctl.error(e); }
+    },
+    cancel() { inflight.clear(); },
+  }, { highWaterMark: 0 });
+
+  // Read-ahead: a range request means a player (or the downloader) will soon want what follows
+  if (partial && last + 1 < piecesOf(size)) {
+    const ahead = async () => {
+      for (let n = last + 1; n <= Math.min(last + READ_AHEAD, piecesOf(size) - 1); n++) {
+        if (budget.ops < 2) break;
+        try { await getPiece(c, request, ctx, key, meta, n, budget); } catch (e) { break; }
+      }
+    };
+    try { ctx.waitUntil(ahead()); } catch (e) { /* no read-ahead */ }
+  }
+  return new Response(body, { status: partial ? 206 : 200, headers });
 }
 
 // ---------------------------------------------------------------------
@@ -160,7 +267,7 @@ export async function clearEdgeLog(c, olderThan) {
 export const pruneEdgeLog = (c) => clearEdgeLog(c, EDGE_TTL * 1000);
 
 // ---------------------------------------------------------------------
-//  The app's Cache tools: is this file cached in the data centre near me, and preload it there
+//  The app's Cache tools: how much of this file is cached in the data centre near me, and preload it
 // ---------------------------------------------------------------------
 async function probe(c, request, key) {
   if (typeof key !== "string" || !validKey(key, "file") || isInternal(key) || key.startsWith(".trash/")) throw new HttpError(400, "Invalid file.");
@@ -170,28 +277,66 @@ async function probe(c, request, key) {
   if (!head.ok) throw new HttpError(502, "Could not read the file (" + head.status + ").");
   const etag = head.headers.get("etag") || "", size = Number(head.headers.get("content-length")) || 0;
   const s = await edgeSettings(c), skip = skippedBy(s, key);
-  const limit = s.on && !skip ? s.max : 0;
-  const base = { key, size, colo, limit, cacheable: false, cached: false };
+  const pieces = size ? piecesOf(size) : 0;
+  const base = { key, size, colo, pieces, cachedPieces: 0, sampled: false, cacheable: false, cached: false };
   if (!s.on) return Object.assign(base, { reason: "The edge cache is off (Settings → Edge cache)." });
   if (skip) return Object.assign(base, { reason: "Caching is turned off for the folder " + skip + " (right-click the folder to turn it back on)." });
   if (!c.PUBLIC_HOST) return Object.assign(base, { reason: "Shared links are off (PUBLIC_HOST is empty), so nothing is cached." });
   if (typeof caches === "undefined") return Object.assign(base, { reason: "The cache is not available here." });
   if (!etag) return Object.assign(base, { reason: "This file has no ETag, so it is never cached." });
   if (!size) return Object.assign(base, { reason: "Empty files are not cached." });
-  if (size > limit) return Object.assign(base, { reason: "Larger than the cache limit (" + Math.round(limit / MIB) + " MB)." });
-  const ckey = edgeKey(c, request, key, etag);
-  const hit = await caches.default.match(new Request(ckey));
-  if (hit && hit.body) hit.body.cancel().catch(() => {});
-  return Object.assign(base, { cacheable: true, cached: !!hit, ckey, etag });
+  // Count cached pieces: all of them up to OPS, otherwise OPS evenly spread ones (an estimate)
+  const check = pieces <= OPS ? [...Array(pieces).keys()] : [...Array(OPS).keys()].map((i) => Math.floor((i * pieces) / OPS));
+  let hits = 0;
+  await Promise.all(check.map(async (n) => {
+    try { const h = await caches.default.match(pieceKey(c, request, key, etag, n)); if (h) { hits++; if (h.body) h.body.cancel().catch(() => {}); } } catch (e) { /* counts as missing */ }
+  }));
+  const cachedPieces = pieces <= OPS ? hits : Math.round((hits / check.length) * pieces);
+  return Object.assign(base, { cacheable: true, cached: hits === check.length, cachedPieces, sampled: pieces > OPS, etag });
 }
-const pub = (p) => ({ key: p.key, size: p.size, colo: p.colo, limit: p.limit, cacheable: p.cacheable, cached: p.cached, reason: p.reason || "" });
+const pub = (p) => ({ key: p.key, size: p.size, colo: p.colo, pieces: p.pieces, cachedPieces: p.cachedPieces, sampled: p.sampled, cacheable: p.cacheable, cached: p.cached, reason: p.reason || "" });
 export async function edgeStatus(c, request, key) { return pub(await probe(c, request, key)); }
-// Fills the cache of the data centre this request runs in. Waits for the fill, so a big file takes a while.
-export async function edgeWarm(c, request, key) {
-  const p = await probe(c, request, key);
-  if (!p.cacheable) throw new HttpError(400, p.reason);
-  if (p.cached) return Object.assign(pub(p), { already: true });
-  const ok = await fillEdge(c, key, p.ckey, p.etag, { colo: p.colo, via: "preload" });
-  if (!ok) throw new HttpError(502, "Could not put the file in the cache. Try again in a moment.");
-  return Object.assign(pub(p), { cached: true });
+
+// Preload into the data centre this request runs in, one round at a time: pieces `from` onwards, PAR in
+// parallel, as many as the request's budget allows (about 20 pieces = 160 MiB per round). The app calls
+// again with `next` until `done`.
+export async function edgeWarm(c, request, key, from) {
+  if (typeof key !== "string" || !validKey(key, "file") || isInternal(key) || key.startsWith(".trash/")) throw new HttpError(400, "Invalid file.");
+  const s = await edgeSettings(c);
+  if (!s.on) throw new HttpError(400, "The edge cache is off (Settings → Edge cache).");
+  if (skippedBy(s, key)) throw new HttpError(400, "Caching is turned off for this folder.");
+  if (!c.PUBLIC_HOST || typeof caches === "undefined") throw new HttpError(400, "The cache is not available.");
+  const head = await store(c).head(key);
+  if (head.status === 404) throw new HttpError(404, "File not found.");
+  if (!head.ok) throw new HttpError(502, "Could not read the file (" + head.status + ").");
+  const meta = { etag: head.headers.get("etag") || "", size: Number(head.headers.get("content-length")) || 0 };
+  if (!meta.etag || !meta.size) throw new HttpError(400, "This file cannot be cached.");
+  const pieces = piecesOf(meta.size);
+  const budget = { ops: OPS };
+  let n = Math.max(0, Math.floor(Number(from) || 0)), failed = 0;
+  // each missing piece costs a cache read and a write; stop while there is budget for a full batch
+  while (n < pieces && budget.ops >= PAR * 2) {
+    const batch = [];
+    for (let i = 0; i < PAR && n < pieces; i++, n++) batch.push(n);
+    const results = await Promise.allSettled(batch.map((k) => warmPiece(c, request, key, meta, k, budget)));
+    failed += results.filter((x) => x.status === "rejected").length;
+  }
+  const done = n >= pieces;
+  if (done) await logFill(c, { key, size: meta.size, etag: meta.etag, colo: coloOf(request), via: "preload" }).catch(() => {});
+  return { key, size: meta.size, colo: coloOf(request), pieces, next: n, done, failed };
+}
+// Like getPiece, but waits for the cache write (a preload must really have stored the piece)
+async function warmPiece(c, request, key, meta, n, budget) {
+  const ckey = pieceKey(c, request, key, meta.etag, n), len = pieceLen(meta.size, n);
+  if (take(budget, 1)) {
+    const hit = await caches.default.match(ckey).catch(() => null);
+    if (hit) { if (hit.body) hit.body.cancel().catch(() => {}); return; }
+  }
+  const start = n * PIECE;
+  const r = await store(c).get(key, { method: "GET", headers: { range: "bytes=" + start + "-" + (start + len - 1) } });
+  if (r.status !== 206 && r.status !== 200) { if (r.body) r.body.cancel().catch(() => {}); throw new Error("storage answered " + r.status); }
+  let buf = new Uint8Array(await r.arrayBuffer());
+  if (r.status === 200) buf = buf.subarray(start, start + len);
+  if (buf.length !== len) throw new Error("short read");
+  if (take(budget, 1)) await caches.default.put(ckey, new Response(buf, { headers: { "content-type": "application/octet-stream", "content-length": String(len), "cache-control": "public, max-age=" + EDGE_TTL } }));
 }
