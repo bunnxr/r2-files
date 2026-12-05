@@ -142,6 +142,23 @@ const TAB_TWITCH = "(function(){var l=document.querySelector('link[rel=icon]');i
   "function tw(){var s=performance.now();(function f(){var t=performance.now()-s;l.href=ic(ang(t).toFixed(1));if(t<700)setTimeout(f,40)})()}" +
   "l.href=ic(0);dk.addEventListener('change',function(){l.href=ic(0)});setTimeout(function lp(){tw();setTimeout(lp,3000)},1000)})();";
 
+// iPhone / iPad: Safari shows only the FIRST page of a PDF inside a frame. There the viewer page draws the
+// PDF itself with PDF.js (public/pdfjs, served as /_pdf.mjs + /_pdf.worker.mjs by worker.js): every page in
+// one scrolling column, each drawn when it comes near the screen. Other browsers keep their own viewer
+// (the iframe). No download / save controls either way. If PDF.js fails, the iframe comes back.
+const PDF_IOS = "const ios=/iP(hone|ad|od)/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);" +
+  "const fr=document.querySelector('iframe');" +
+  "if(ios&&fr){const box=document.createElement('div');box.id='pdf';fr.replaceWith(box);" +
+  "try{const p=await import('/_pdf.mjs');p.GlobalWorkerOptions.workerSrc='/_pdf.worker.mjs';" +
+  "const doc=await p.getDocument({url:location.pathname+'?raw=1',isEvalSupported:false}).promise;" +
+  "const dpr=Math.min(window.devicePixelRatio||1,2),v1=(await doc.getPage(1)).getViewport({scale:1});" +
+  "const draw=async(s)=>{const pg=await doc.getPage(+s.dataset.n),b=pg.getViewport({scale:1});s.style.aspectRatio=b.width+'/'+b.height;" +
+  "const v=pg.getViewport({scale:s.clientWidth/b.width*dpr}),c=document.createElement('canvas');c.width=Math.floor(v.width);c.height=Math.floor(v.height);s.appendChild(c);" +
+  "await pg.render({canvasContext:c.getContext('2d'),viewport:v}).promise};" +
+  "const io=new IntersectionObserver((es)=>{for(const e of es)if(e.isIntersecting){io.unobserve(e.target);draw(e.target)}},{rootMargin:'1200px 0px'});" +
+  "for(let i=1;i<=doc.numPages;i++){const s=document.createElement('div');s.className='pg';s.dataset.n=i;s.style.aspectRatio=v1.width+'/'+v1.height;box.appendChild(s);io.observe(s)}" +
+  "}catch(e){box.replaceWith(fr)}}";
+
 // Sub-requests a view-only file may be loaded by (from the viewer page). "empty" covers the
 // follow-up range requests some built-in viewers make (e.g. large PDFs).
 const VIEW_DESTS = new Set(["video", "audio", "image", "iframe", "embed", "object", "empty"]);
@@ -151,6 +168,7 @@ const VIEW_DESTS = new Set(["video", "audio", "image", "iframe", "embed", "objec
 function viewerPage(key, cache, guard) {
   const name = key.split("/").pop(), mime = viewMime(name);
   if (!mime || /^text\/html/.test(mime)) return null; // HTML files show themselves (sandboxed)
+  const pdf = mime === "application/pdf";
   const n = escHtml(name);
   const media = guard ? ' controlslist="nodownload noremoteplayback noplaybackrate" disablepictureinpicture disableremoteplayback' : '';
   let body;
@@ -168,10 +186,12 @@ function viewerPage(key, cache, guard) {
     'video,img{max-width:100%;max-height:100%;display:block}iframe{width:100%;height:100%;border:0;background:#fff}' +
     'audio{width:min(420px,90vw)}' +
     (guard ? 'video,img,audio{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}img{pointer-events:none}' : '') +
-    '</style>' + script + '</head><body><main>' + body + '</main></body></html>';
+    (pdf ? '#pdf{width:100%;height:100%;overflow:auto;-webkit-overflow-scrolling:touch;background:#2b2f2d}#pdf .pg{width:min(calc(100% - 16px),900px);margin:8px auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}#pdf canvas{display:block;width:100%;height:100%;-webkit-touch-callout:none}' : '') +
+    '</style>' + script + '</head><body><main>' + body + '</main>' + (pdf ? '<script type="module" nonce="' + nonce + '">' + PDF_IOS + '</script>' : '') + '</body></html>';
   return new Response(html, { headers: {
     "content-type": "text/html; charset=utf-8", "cache-control": guard ? "private, no-store" : cache, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'nonce-" + nonce + "'",
+    // 'self' scripts / workers / connect are only for PDF.js on iPhone / iPad (served from this domain)
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'nonce-" + nonce + "'" + (pdf ? " 'self'; worker-src 'self'; connect-src 'self'; font-src data: blob:" : ""),
     "vary": "Sec-Fetch-Dest, Sec-Fetch-Site",
   } });
 }

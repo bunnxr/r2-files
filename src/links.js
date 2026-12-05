@@ -59,7 +59,7 @@ async function inShortener(c, name) {
 const shortenerTaken = (c, name) => new HttpError(409, (c.LINK_HOST || c.PUBLIC_HOST) + "/" + name + " already exists in your link shortener. Pick another address.");
 
 // Addresses a link may never use: the browser asks every domain for /favicon.ico (served by worker.js)
-const RESERVED = new Set(["favicon.ico"]);
+const RESERVED = new Set(["favicon.ico", "_pdf.mjs", "_pdf.worker.mjs"]); // also PDF.js for the iOS PDF viewer (worker.js)
 
 // First unused address based on the file name: charlie.zip, then charlie-2.zip, charlie-3.zip …
 // Existing links (even expired ones) are never taken over: each one is a separate link now.

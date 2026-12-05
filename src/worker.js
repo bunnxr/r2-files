@@ -46,6 +46,13 @@ async function handle(request, env, ctx) {
     const res = await env.ASSETS.fetch(new Request(url.origin + "/favicon.ico"));
     if (res.ok) return new Response(res.body, { headers: { "content-type": "image/x-icon", "cache-control": "public, max-age=86400" } });
   }
+  // PDF.js for the link viewer page on iPhone / iPad (iOS shows only the first page of an embedded PDF).
+  // Single-segment names starting with "_" so the shortener passes them on and never treats them as links.
+  const PDFJS = { "/_pdf.mjs": "/pdfjs/pdf.min.mjs", "/_pdf.worker.mjs": "/pdfjs/pdf.worker.min.mjs" };
+  if ((isPublicHost || isLinkHost) && PDFJS[url.pathname] && env.ASSETS) {
+    const res = await env.ASSETS.fetch(new Request(url.origin + PDFJS[url.pathname]));
+    if (res.ok) return new Response(res.body, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=604800", "x-content-type-options": "nosniff" } });
+  }
   if (isPublicHost) return servePublic(request, c, url, { ctx });
   if (isLinkHost) return servePublic(request, c, url, { shortOnly: true, ctx }); // bunnxr.com: short links only, no public folders
   // The shortener's "R2 files" folder, through its service binding (see src/internal.js)
