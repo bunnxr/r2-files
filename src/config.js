@@ -88,11 +88,6 @@ function getConfig(env) {
   // other is the Client Secret. Without both, requests go out without them, as before.
   const a1 = zv("ZENITH_CF_ACCESS"), a2 = zv("ZENITH_CF_KEY");
   if (c.ZENITH && a1 && a2) c.ZENITH.access = a2.endsWith(".access") && !a1.endsWith(".access") ? { id: a2, secret: a1 } : { id: a1, secret: a2 };
-  // Oracle, s3proxy on the Oracle VPS (src/storage/oracle.js, vps-drive/), reached directly (not through
-  // Cloudflare). Read only from the secrets ORACLE_ENDPOINT (e.g. https://oracles3.bunnxr.com:8443),
-  // ORACLE_BUCKET, ORACLE_KEY and ORACLE_SECRET. If any is missing, Oracle is off and nothing else changes.
-  const oracle = { endpoint: zv("ORACLE_ENDPOINT").replace(/\/+$/, ""), bucket: zv("ORACLE_BUCKET"), key: zv("ORACLE_KEY"), secret: zv("ORACLE_SECRET") };
-  c.ORACLE = /^https:\/\/[^/\s]+$/.test(oracle.endpoint) && oracle.bucket && oracle.key && oracle.secret ? oracle : null;
   return c;
 }
 
