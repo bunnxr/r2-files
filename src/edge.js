@@ -112,32 +112,68 @@ const pieceLen = (size, n) => Math.min(PIECE, size - n * PIECE);
 const take = (budget, n) => { if (budget.ops < n) return false; budget.ops -= n; return true; };
 const bare = (e) => String(e || "").replace(/^W\//, "");
 
-// One piece: from this data centre's cache, or from storage (then put in the cache in the background).
-// -> { buf: Uint8Array, hit: boolean }. Throws if the file changed (other ETag) or storage fails.
-async function getPiece(c, request, ctx, key, meta, n, budget, cacheIt = true) {
+// Bytes [from, to] of a stream (offsets inside it), passed on chunk by chunk without collecting them
+function sliceStream(stream, from, to) {
+  let pos = 0;
+  return stream.pipeThrough(new TransformStream({
+    transform(chunk, ctl) {
+      const a = Math.max(from - pos, 0), b = Math.min(to - pos + 1, chunk.length);
+      if (a < b) ctl.enqueue(a === 0 && b === chunk.length ? chunk : chunk.subarray(a, b));
+      pos += chunk.length;
+      if (pos > to) ctl.terminate();
+    },
+  }));
+}
+const putHeaders = (len) => ({ "content-type": "application/octet-stream", "content-length": String(len), "cache-control": "public, max-age=" + EDGE_TTL });
+
+// One piece, bytes [a, b] of it (offsets inside the piece), as a STREAM: nothing is collected in memory.
+//   hit:  this data centre's cache answers the exact sub-range itself (the Cache API serves Range requests)
+//   miss: the whole piece is read from storage; one branch goes to the cache (in the background), the
+//         other to the viewer. The tee keeps at most one piece buffered when the viewer is slower.
+// -> { stream, hit }. Throws if the file changed (other ETag) or storage fails.
+async function getPiece(c, request, ctx, key, meta, n, budget, a, b, cacheIt = true) {
   const start = n * PIECE, len = pieceLen(meta.size, n);
   const ckey = pieceKey(c, request, key, meta.etag, n);
+  const whole = a === 0 && b === len - 1;
   if (cacheIt && take(budget, 1)) {
     try {
-      const hit = await caches.default.match(ckey);
-      if (hit) {
-        const buf = new Uint8Array(await hit.arrayBuffer());
-        if (buf.length === len) return { buf, hit: true };
+      const hit = await caches.default.match(new Request(ckey, { headers: whole ? {} : { range: "bytes=" + a + "-" + b } }));
+      if (hit && hit.body) {
+        if (hit.status === 206 || (hit.status === 200 && whole)) return { stream: hit.body, hit: true };
+        if (hit.status === 200) return { stream: sliceStream(hit.body, a, b), hit: true }; // a cache that ignored the range
+        hit.body.cancel().catch(() => {});
       }
     } catch (e) { /* read it from storage */ }
   }
-  const r = await store(c).get(key, { method: "GET", headers: { range: "bytes=" + start + "-" + (start + len - 1) } });
-  if (r.status !== 206 && r.status !== 200) { if (r.body) r.body.cancel().catch(() => {}); throw new Error("storage answered " + r.status); }
+  const storeIt = cacheIt && take(budget, 1);
+  // Not cached and not going to be: read just the bytes needed
+  const rs = storeIt ? start : start + a, re = storeIt ? start + len - 1 : start + b;
+  const r = await store(c).get(key, { method: "GET", headers: { range: "bytes=" + rs + "-" + re } });
+  if ((r.status !== 206 && r.status !== 200) || !r.body) { if (r.body) r.body.cancel().catch(() => {}); throw new Error("storage answered " + r.status); }
   const et = r.headers.get("etag");
-  if (et && bare(et) !== bare(meta.etag)) { if (r.body) r.body.cancel().catch(() => {}); throw new Error("the file changed"); }
-  let buf = new Uint8Array(await r.arrayBuffer());
-  if (r.status === 200) buf = buf.subarray(start, start + len); // a storage that ignored the Range
-  if (buf.length !== len) throw new Error("short read");
-  if (cacheIt && take(budget, 1)) {
-    const put = caches.default.put(ckey, new Response(buf, { headers: { "content-type": "application/octet-stream", "content-length": String(len), "cache-control": "public, max-age=" + EDGE_TTL } })).catch(() => {});
-    try { ctx.waitUntil(put); } catch (e) { /* no context: the put still runs while this request lives */ }
+  if (et && bare(et) !== bare(meta.etag)) { r.body.cancel().catch(() => {}); throw new Error("the file changed"); }
+  let body = r.status === 200 ? sliceStream(r.body, rs, re) : r.body; // a storage that ignored the Range
+  if (!storeIt) return { stream: body, hit: false };
+  const [toCache, toViewer] = body.tee();
+  const put = caches.default.put(ckey, new Response(toCache, { headers: putHeaders(len) })).catch(() => {});
+  try { ctx.waitUntil(put); } catch (e) { /* no context: the put still runs while this request lives */ }
+  return { stream: whole ? toViewer : sliceStream(toViewer, a, b), hit: false };
+}
+
+// Cache one piece without sending it anywhere (read-ahead and preload). Resolves when it is stored.
+async function fillPiece(c, request, key, meta, n, budget) {
+  const ckey = pieceKey(c, request, key, meta.etag, n), len = pieceLen(meta.size, n), start = n * PIECE;
+  if (take(budget, 1)) {
+    const hit = await caches.default.match(ckey).catch(() => null);
+    if (hit) { if (hit.body) hit.body.cancel().catch(() => {}); return "hit"; }
   }
-  return { buf, hit: false };
+  if (!take(budget, 1)) return "skipped";
+  const r = await store(c).get(key, { method: "GET", headers: { range: "bytes=" + start + "-" + (start + len - 1) } });
+  if ((r.status !== 206 && r.status !== 200) || !r.body) { if (r.body) r.body.cancel().catch(() => {}); throw new Error("storage answered " + r.status); }
+  const et = r.headers.get("etag");
+  if (et && bare(et) !== bare(meta.etag)) { r.body.cancel().catch(() => {}); throw new Error("the file changed"); }
+  await caches.default.put(ckey, new Response(r.status === 200 ? sliceStream(r.body, start, start + len - 1) : r.body, { headers: putHeaders(len) }));
+  return "filled";
 }
 
 // "bytes=a-b" | "bytes=a-" | "bytes=-n" -> { start, end, open } | null (no or unusable Range) | "bad" (416)
@@ -158,13 +194,13 @@ function parseRange(hdr, size) {
 const logged = new Set(); // files whose first fill was logged by this isolate
 export async function serveChunked(c, request, ctx, key, meta, range) {
   const size = meta.size;
-  let start = 0, end = size - 1, partial = false;
+  let start = 0, end = size - 1, partial = false, open = false;
   const r = range ? parseRange(range, size) : null;
   if (r === "bad") return new Response(null, { status: 416, headers: { "content-range": "bytes */" + size, "accept-ranges": "bytes" } });
   if (r) {
-    ({ start, end } = r); partial = true;
+    ({ start, end, open } = r); partial = true;
     // an open-ended range gets at most RANGE_CAP pieces, ending on a piece boundary; the player asks again
-    if (r.open) end = Math.min(end, (Math.floor(start / PIECE) + RANGE_CAP) * PIECE - 1);
+    if (open) end = Math.min(end, (Math.floor(start / PIECE) + RANGE_CAP) * PIECE - 1);
   }
   const first = Math.floor(start / PIECE), last = Math.floor(end / PIECE);
   const headers = new Headers({ "content-length": String(end - start + 1), "accept-ranges": "bytes", etag: meta.etag });
@@ -176,56 +212,59 @@ export async function serveChunked(c, request, ctx, key, meta, range) {
 
   if (request.method === "HEAD") return new Response(null, { status: partial ? 206 : 200, headers });
 
-  // Pieces in flight: up to PAR read ahead of the one being sent, so storage reads overlap
-  const inflight = new Map();
+  // The bytes wanted from piece n (offsets inside it)
+  const part = (n) => [n === first ? start - n * PIECE : 0, n === last ? end - n * PIECE : pieceLen(size, n) - 1];
+  // Pieces opened ahead of the one being sent (up to PAR), so storage reads overlap. Opening a piece
+  // starts its storage read and, on a miss, its cache write; its bytes flow when it is piped below.
+  const opened = new Map();
   let next = first;
-  const launch = () => {
-    while (inflight.size < PAR && next <= last) {
+  const open_ = () => {
+    while (opened.size < PAR && next <= last) {
       const n = next++;
-      const p = getPiece(c, request, ctx, key, meta, n, budget);
+      const p = getPiece(c, request, ctx, key, meta, n, budget, ...part(n));
       p.catch(() => {}); // handled where it is awaited
-      inflight.set(n, p);
+      opened.set(n, p);
     }
   };
-  launch();
+  open_();
   let firstPiece;
-  try { firstPiece = await inflight.get(first); } catch (e) { inflight.clear(); return null; }
-  inflight.delete(first);
+  try { firstPiece = await opened.get(first); } catch (e) { opened.clear(); return null; }
   headers.set("x-edge-cache", firstPiece.hit ? "HIT" : "MISS");
   if (!firstPiece.hit && first === 0 && !logged.has(key + meta.etag)) {
     logged.add(key + meta.etag);
     try { ctx.waitUntil(logFill(c, { key, size, etag: meta.etag, colo, via: "view" }).catch(() => {})); } catch (e) { /* no log */ }
   }
 
-  let current = first, pending = firstPiece;
-  const slice = (n, buf) => buf.subarray(n === first ? start - n * PIECE : 0, n === last ? end - n * PIECE + 1 : buf.length);
-  const body = new ReadableStream({
-    async pull(ctl) {
-      try {
-        if (current > last) { ctl.close(); return; }
-        const piece = pending || (await inflight.get(current));
-        pending = null;
-        inflight.delete(current);
-        ctl.enqueue(slice(current, piece.buf));
-        current++;
-        launch();
-        if (current > last) ctl.close();
-      } catch (e) { ctl.error(e); }
-    },
-    cancel() { inflight.clear(); },
-  }, { highWaterMark: 0 });
+  // Pieces are piped one after another into one response stream: no bytes are copied or collected
+  const { readable, writable } = new TransformStream();
+  (async () => {
+    try {
+      for (let n = first; n <= last; n++) {
+        const piece = n === first ? firstPiece : await opened.get(n);
+        opened.delete(n);
+        open_();
+        await piece.stream.pipeTo(writable, { preventClose: true });
+      }
+      await writable.close();
+    } catch (e) {
+      for (const p of opened.values()) p.then((x) => x.stream.cancel().catch(() => {}), () => {});
+      opened.clear();
+      writable.abort(e).catch(() => {});
+    }
+  })();
 
-  // Read-ahead: a range request means a player (or the downloader) will soon want what follows
-  if (partial && last + 1 < piecesOf(size)) {
+  // Read-ahead after an open-ended range (a media player: it will soon ask for what follows).
+  // Not after a closed range: the downloader asks for every piece itself.
+  if (partial && open && last + 1 < piecesOf(size)) {
     const ahead = async () => {
       for (let n = last + 1; n <= Math.min(last + READ_AHEAD, piecesOf(size) - 1); n++) {
         if (budget.ops < 2) break;
-        try { await getPiece(c, request, ctx, key, meta, n, budget); } catch (e) { break; }
+        try { await fillPiece(c, request, key, meta, n, budget); } catch (e) { break; }
       }
     };
     try { ctx.waitUntil(ahead()); } catch (e) { /* no read-ahead */ }
   }
-  return new Response(body, { status: partial ? 206 : 200, headers });
+  return new Response(readable, { status: partial ? 206 : 200, headers });
 }
 
 // ---------------------------------------------------------------------
@@ -318,25 +357,10 @@ export async function edgeWarm(c, request, key, from) {
   while (n < pieces && budget.ops >= PAR * 2) {
     const batch = [];
     for (let i = 0; i < PAR && n < pieces; i++, n++) batch.push(n);
-    const results = await Promise.allSettled(batch.map((k) => warmPiece(c, request, key, meta, k, budget)));
+    const results = await Promise.allSettled(batch.map((k) => fillPiece(c, request, key, meta, k, budget)));
     failed += results.filter((x) => x.status === "rejected").length;
   }
   const done = n >= pieces;
   if (done) await logFill(c, { key, size: meta.size, etag: meta.etag, colo: coloOf(request), via: "preload" }).catch(() => {});
   return { key, size: meta.size, colo: coloOf(request), pieces, next: n, done, failed };
-}
-// Like getPiece, but waits for the cache write (a preload must really have stored the piece)
-async function warmPiece(c, request, key, meta, n, budget) {
-  const ckey = pieceKey(c, request, key, meta.etag, n), len = pieceLen(meta.size, n);
-  if (take(budget, 1)) {
-    const hit = await caches.default.match(ckey).catch(() => null);
-    if (hit) { if (hit.body) hit.body.cancel().catch(() => {}); return; }
-  }
-  const start = n * PIECE;
-  const r = await store(c).get(key, { method: "GET", headers: { range: "bytes=" + start + "-" + (start + len - 1) } });
-  if (r.status !== 206 && r.status !== 200) { if (r.body) r.body.cancel().catch(() => {}); throw new Error("storage answered " + r.status); }
-  let buf = new Uint8Array(await r.arrayBuffer());
-  if (r.status === 200) buf = buf.subarray(start, start + len);
-  if (buf.length !== len) throw new Error("short read");
-  if (take(budget, 1)) await caches.default.put(ckey, new Response(buf, { headers: { "content-type": "application/octet-stream", "content-length": String(len), "cache-control": "public, max-age=" + EDGE_TTL } }));
 }

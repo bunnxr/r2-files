@@ -198,7 +198,9 @@ function viewerPage(key, cache, guard) {
 //  A browser downloads a file over ONE connection, and on a long route (India ⇄ Singapore) that one
 //  connection is the limit. This page fetches the file as PIECE-sized ranges over CONN connections at
 //  once (each range is exactly one cached piece, so every request is one cache read: src/edge.js),
-//  retries a failed piece, and saves the result:
+//  retries a failed piece (with back-off), gives a straggler a second request once every piece has
+//  been started (2.5x slower than the typical piece, at least 2.5 s; the first copy to finish wins),
+//  and saves the result:
 //    - Chrome / Edge: written straight to disk as pieces arrive (File System Access), any size;
 //    - other browsers: put together in memory and saved (up to BLOB_MAX), else a normal download.
 //  "Normal download" (?direct=1) is the plain single-connection download, also the fallback.
@@ -208,6 +210,7 @@ const fmtSize = (n) => { const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; whi
 const DOWNLOADER = "const $=(i)=>document.getElementById(i);" +
   "const fmt=(n)=>{const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):n)+' '+u[i]};" +
   "const tm=(s)=>!isFinite(s)||s<0?'':s<60?Math.ceil(s)+' s':s<3600?Math.floor(s/60)+' min '+Math.ceil(s%60)+' s':Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min';" +
+  "const sleep=(ms)=>new Promise((ok)=>setTimeout(ok,ms));" +
   "const SRC=location.pathname+'?dl=1&direct=1';" +
   "const mobile=/iPhone|iPad|iPod|Android/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);" +
   "const BLOB_MAX=mobile?256*1048576:1024*1048576;" +
@@ -216,27 +219,45 @@ const DOWNLOADER = "const $=(i)=>document.getElementById(i);" +
   "let w=null,parts=null;" +
   "if(window.showSaveFilePicker){try{const h=await showSaveFilePicker({suggestedName:NAME});w=await h.createWritable()}catch(e){if(e&&e.name==='AbortError'){busy=false;$('go').disabled=false;return}w=null}}" +
   "if(!w){if(SIZE<=BLOB_MAX)parts=[];else{location.href=SRC;return}}" +
-  "const total=Math.ceil(SIZE/PIECE);let next=0,bytes=0,failed=null;const t0=performance.now(),hist=[[t0,0]];" +
+  // live: pieces being fetched (i -> { t0, got: bytes per attempt, ctrls, done, hedged }); durs: finished piece times
+  "const total=Math.ceil(SIZE/PIECE);let next=0,failed=null,doneBytes=0;const live=new Map(),durs=[];" +
+  "const median=()=>{if(!durs.length)return 0;const s=[...durs].sort((a,b)=>a-b);return s[s.length>>1]};" +
+  "const shown=()=>{let b=doneBytes;for(const p of live.values())if(!p.done)b+=Math.max(0,...p.got);return b};" +
+  "const t0=performance.now(),hist=[[t0,0]];" +
   "$('bar').hidden=false;$('go').textContent='Downloading…';" +
-  "const paint=()=>{const now=performance.now();hist.push([now,bytes]);while(hist.length>2&&now-hist[0][0]>3000)hist.shift();" +
+  "const paint=()=>{const now=performance.now(),bytes=shown();hist.push([now,bytes]);while(hist.length>2&&now-hist[0][0]>3000)hist.shift();" +
   "const sp=(bytes-hist[0][1])/Math.max(.001,(now-hist[0][0])/1000);" +
   "$('fill').style.width=(bytes/SIZE*100).toFixed(1)+'%';" +
   "$('st').textContent=fmt(bytes)+' of '+fmt(SIZE)+'  ·  '+fmt(sp)+'/s'+(sp>0&&bytes<SIZE?'  ·  '+tm((SIZE-bytes)/sp)+' left':'')};" +
   "const timer=setInterval(paint,250);" +
-  "const one=async(i)=>{const s=i*PIECE,e=Math.min(SIZE,s+PIECE)-1,len=e-s+1;" +
-  "for(let a=1;;a++){let got=0;try{const r=await fetch(SRC,{headers:{Range:'bytes='+s+'-'+e},cache:'no-store'});" +
+  // one request for piece i (attempt slot k: 0 = normal, 1 = duplicate); resolves with the bytes
+  "const attempt=async(i,p,k)=>{const s=i*PIECE,e=Math.min(SIZE,s+PIECE)-1,len=e-s+1,ctrl=new AbortController();p.ctrls.push(ctrl);p.got[k]=0;" +
+  "const r=await fetch(SRC,{headers:{Range:'bytes='+s+'-'+e},cache:'no-store',signal:ctrl.signal});" +
   "if(r.status!==206&&!(r.status===200&&s===0&&len===SIZE))throw new Error('HTTP '+r.status);" +
   "const rd=r.body.getReader(),buf=new Uint8Array(len);let off=0;" +
-  "for(;;){const x=await rd.read();if(x.done)break;if(off+x.value.length>len)throw new Error('too long');buf.set(x.value,off);off+=x.value.length;got+=x.value.length;bytes+=x.value.length}" +
-  "if(off!==len)throw new Error('short');return buf}" +
-  "catch(err){bytes-=got;if(a>=5)throw err;await new Promise((ok)=>setTimeout(ok,400*a*a))}}};" +
-  "const lane=async()=>{while(next<total&&!failed){const i=next++;const buf=await one(i);" +
-  "if(w)await w.write({type:'write',position:i*PIECE,data:buf});else parts[i]=buf}};" +
+  "for(;;){const x=await rd.read();if(x.done)break;if(off+x.value.length>len)throw new Error('too long');buf.set(x.value,off);off+=x.value.length;p.got[k]=off}" +
+  "if(off!==len)throw new Error('short');return buf};" +
+  // the first finished copy of a piece is kept; the other request is cancelled
+  "const commit=async(i,p,buf)=>{if(p.done)return;p.done=true;for(const c of p.ctrls)try{c.abort()}catch(e){}" +
+  "live.delete(i);durs.push(performance.now()-p.t0);doneBytes+=buf.length;" +
+  "if(w)await w.write({type:'write',position:i*PIECE,data:buf});else parts[i]=buf};" +
+  // a piece with retries (slow back-off), unless a duplicate finished it first
+  "const run=async(i)=>{const p={t0:performance.now(),got:[],ctrls:[],done:false,hedged:false};live.set(i,p);" +
+  "for(let a=1;;a++){try{const buf=await attempt(i,p,0);await commit(i,p,buf);return}" +
+  "catch(err){if(p.done)return;p.got[0]=0;if(a>=5){failed=failed||err;return}await sleep(400*a*a)}}};" +
+  // straggler: once every piece has been started, a piece far slower than usual gets a second request
+  "const hedge=async(i,p)=>{try{const buf=await attempt(i,p,1);await commit(i,p,buf)}catch(e){p.got[1]=0}};" +
+  "const lane=async()=>{for(;;){if(failed)return;" +
+  "if(next<total){await run(next++);continue}" +
+  "const now=performance.now(),lim=Math.max(2500,median()*2.5);let pick=null;" +
+  "for(const [i,p] of live)if(!p.done&&!p.hedged&&now-p.t0>lim&&(!pick||p.t0<pick[1].t0))pick=[i,p];" +
+  "if(pick){pick[1].hedged=true;await hedge(pick[0],pick[1]);continue}" +
+  "if(![...live.values()].some((p)=>!p.done))return;await sleep(200)}};" +
   "try{await Promise.all(Array.from({length:Math.min(CONN,total)},()=>lane().catch((e)=>{failed=failed||e})));if(failed)throw failed;" +
   "if(w)await w.close();else{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(parts,{type:TYPE||'application/octet-stream'}));a.download=NAME;document.body.appendChild(a);a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}" +
   "clearInterval(timer);paint();const secs=Math.max(.1,(performance.now()-t0)/1000);" +
   "$('go').textContent='Done';$('st').textContent='Saved '+fmt(SIZE)+' in '+tm(secs)+'  ·  average '+fmt(SIZE/secs)+'/s'}" +
-  "catch(err){clearInterval(timer);try{if(w)await w.abort()}catch(e){}" +
+  "catch(err){clearInterval(timer);for(const p of live.values())for(const c of p.ctrls)try{c.abort()}catch(e){}try{if(w)await w.abort()}catch(e){}" +
   "$('go').textContent='Try again';$('go').disabled=false;busy=false;" +
   "$('st').textContent='Stopped: '+(err&&err.message||err)+'. Try again, or use the normal download.'}};";
 
