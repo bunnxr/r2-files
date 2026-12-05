@@ -6,7 +6,7 @@
 // starting with "zenith:/" (range requests work, so video seeks). Nothing is buffered.
 import { validKey, isInternal, viewMime } from "./util.js";
 import { encPath } from "./sigv4.js";
-import { store } from "./storage/index.js";
+import { store, driveOf } from "./storage/index.js";
 import { contentDisposition } from "./uploads.js";
 import { lookupLink, dropExpired } from "./links.js";
 import { edgeLimit, edgeKey, scheduleFill } from "./edge.js";
@@ -165,19 +165,26 @@ const VIEW_DESTS = new Set(["video", "audio", "image", "iframe", "embed", "objec
 
 // guard: view-only link. Hides the download / picture-in-picture options, turns off right-click and
 // the long-press menu, and hides the PDF toolbar (Chrome / Edge honour #toolbar=0).
-function viewerPage(key, cache, guard) {
+// ext: where the page loads the file from, when not from this link itself ("?raw=1"): a presigned
+// address on the Oracle VPS, so the bytes go straight from the VPS to the viewer, not through Cloudflare.
+function viewerPage(key, cache, guard, ext) {
   const name = key.split("/").pop(), mime = viewMime(name);
   if (!mime || /^text\/html/.test(mime)) return null; // HTML files show themselves (sandboxed)
   const pdf = mime === "application/pdf";
   const n = escHtml(name);
+  const src = ext ? escHtml(ext) : "?raw=1";
+  const extOrigin = ext ? " " + new URL(ext).origin : "";
   const media = guard ? ' controlslist="nodownload noremoteplayback noplaybackrate" disablepictureinpicture disableremoteplayback' : '';
   let body;
-  if (mime.startsWith("video/")) body = '<video src="?raw=1" controls autoplay playsinline preload="metadata"' + media + '></video>';
-  else if (mime.startsWith("audio/")) body = '<audio src="?raw=1" controls autoplay preload="metadata"' + media + '></audio>';
-  else if (mime.startsWith("image/")) body = '<img src="?raw=1" alt="' + n + '"' + (guard ? ' draggable="false"' : '') + '>';
-  else body = '<iframe src="?raw=1' + (guard && mime === "application/pdf" ? '#toolbar=0&amp;navpanes=0' : '') + '" title="' + n + '"></iframe>'; // PDF, text, JSON …
+  if (mime.startsWith("video/")) body = '<video src="' + src + '" controls autoplay playsinline preload="metadata"' + media + '></video>';
+  else if (mime.startsWith("audio/")) body = '<audio src="' + src + '" controls autoplay preload="metadata"' + media + '></audio>';
+  else if (mime.startsWith("image/")) body = '<img src="' + src + '" alt="' + n + '"' + (guard ? ' draggable="false"' : '') + '>';
+  else body = '<iframe src="' + src + (guard && mime === "application/pdf" ? '#toolbar=0&amp;navpanes=0' : '') + '" title="' + n + '"></iframe>'; // PDF, text, JSON …
   const nonce = crypto.randomUUID().replace(/-/g, "");
-  const script = '<script nonce="' + nonce + '">' + TAB_TWITCH + (guard ? 'addEventListener("contextmenu",function(e){e.preventDefault()});addEventListener("dragstart",function(e){e.preventDefault()});addEventListener("keydown",function(e){if((e.ctrlKey||e.metaKey)&&(e.key==="s"||e.key==="S"))e.preventDefault()})' : '') + '</script>';
+  // From the VPS there is no second copy to fall back to: if it is offline, say so instead of a broken player
+  const offline = ext ? 'addEventListener("error",function(e){var t=e.target;if(t&&/^(VIDEO|AUDIO|IMG)$/.test(t.tagName)){var m=document.querySelector("main");if(m)m.innerHTML="<p style=\\"padding:24px;text-align:center;color:#9aa3b8\\">This file could not be loaded: the server it is on may be offline. Try again later.</p>"}},true);' : '';
+  const script = '<script nonce="' + nonce + '">' + TAB_TWITCH + offline + (guard ? 'addEventListener("contextmenu",function(e){e.preventDefault()});addEventListener("dragstart",function(e){e.preventDefault()});addEventListener("keydown",function(e){if((e.ctrlKey||e.metaKey)&&(e.key==="s"||e.key==="S"))e.preventDefault()})' : '') + '</script>';
+  const pdfScript = PDF_IOS.replace("location.pathname+'?raw=1'", ext ? JSON.stringify(ext).replace(/</g, "\\u003c") : "location.pathname+'?raw=1'");
   const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>' + n + '</title><link rel="icon" type="image/svg+xml" href="' + BUNNY_ICON + '"><link rel="alternate icon" href="/favicon.ico">' +
     '<meta name="robots" content="noindex"><meta name="theme-color" content="#050609"><style>' +
@@ -187,11 +194,11 @@ function viewerPage(key, cache, guard) {
     'audio{width:min(420px,90vw)}' +
     (guard ? 'video,img,audio{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}img{pointer-events:none}' : '') +
     (pdf ? '#pdf{width:100%;height:100%;overflow:auto;-webkit-overflow-scrolling:touch;background:#0e1118}#pdf .pg{width:min(calc(100% - 16px),900px);margin:8px auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}#pdf canvas{display:block;width:100%;height:100%;-webkit-touch-callout:none}' : '') +
-    '</style>' + script + '</head><body><main>' + body + '</main>' + (pdf ? '<script type="module" nonce="' + nonce + '">' + PDF_IOS + '</script>' : '') + '</body></html>';
+    '</style>' + script + '</head><body><main>' + body + '</main>' + (pdf ? '<script type="module" nonce="' + nonce + '">' + pdfScript + '</script>' : '') + '</body></html>';
   return new Response(html, { headers: {
     "content-type": "text/html; charset=utf-8", "cache-control": guard ? "private, no-store" : cache, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
     // 'self' scripts / workers / connect are only for PDF.js on iPhone / iPad (served from this domain)
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'nonce-" + nonce + "'" + (pdf ? " 'self'; worker-src 'self'; connect-src 'self'; font-src data: blob:" : ""),
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: blob:" + extOrigin + "; media-src 'self'" + extOrigin + "; frame-src 'self'" + extOrigin + "; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'nonce-" + nonce + "'" + (pdf ? " 'self'; worker-src 'self'; connect-src 'self'" + extOrigin + "; font-src data: blob:" : ""),
     "vary": "Sec-Fetch-Dest, Sec-Fetch-Site",
   } });
 }
@@ -211,14 +218,20 @@ export async function servePublic(request, c, url, { shortOnly, ctx } = {}) {
     if (rec.exp && rec.exp * 1000 < Date.now()) { await dropExpired(c, path); return plain("This link has expired.", 410); }
     const cache = rec.exp ? "private, max-age=0, must-revalidate" : "public, max-age=300";
     const raw = url.searchParams.has("raw");
+    const fname = rec.key.split("/").pop();
+    // Files on Oracle (the VPS drive) are loaded straight from the VPS at a short-lived presigned address,
+    // never through Cloudflare: the viewer page points at it, and downloads / embeds are sent to it.
+    const onOracle = driveOf(c, rec.key) === "oracle";
+    const direct = (disp) => store(c).direct(rec.key, { disposition: disp ? contentDisposition(disp, rec.key) : "", type: viewMime(fname) || "", seconds: 21600 });
 
     // View links are view-only: the file is handed out only to the viewer page's own player / image / frame
     // (a same-site sub-request), never to a tab, a download (?dl=1 is ignored), another site, curl or a bot.
     // This stops casual saving; it cannot stop someone determined (developer tools, screen recording).
+    // On Oracle the page loads the file from the VPS at an address that expires (after 6 hours).
     if (rec.mode === "view") {
       const dest = request.headers.get("sec-fetch-dest") || "", site = request.headers.get("sec-fetch-site") || "";
       if (dest === "document") {
-        const page = viewerPage(rec.key, cache, true);
+        const page = viewerPage(rec.key, cache, true, onOracle ? await direct("inline") : null);
         if (page) return page;
         // not something a browser can show by itself (e.g. an HTML file): serve it as is, sandboxed
       } else if ((site !== "same-origin" && site !== "none") || !VIEW_DESTS.has(dest)) { // "none": requests made by the browser itself (built-in PDF viewer)
@@ -233,8 +246,13 @@ export async function servePublic(request, c, url, { shortOnly, ctx } = {}) {
     // carries the site's logo and the file name. The page loads the file itself from ?raw=1. Everything else
     // (video players, <img> embeds, iframes, curl, link-preview bots, ?dl=1) still gets the bare file.
     if (!dl && !raw && rec.mode !== "download" && request.method === "GET" && request.headers.get("sec-fetch-dest") === "document") {
-      const page = viewerPage(rec.key, cache);
+      const page = viewerPage(rec.key, cache, false, onOracle ? await direct("inline") : null);
       if (page) return page;
+    }
+    // Oracle: everything else (downloads, ?raw=1, embeds, curl) is sent to the VPS for the bytes
+    if (onOracle && request.method === "GET") {
+      const to = await direct(dl || rec.mode === "download" ? "attachment" : rec.mode === "view" || raw ? "inline" : "");
+      return new Response(null, { status: 302, headers: { location: to, "cache-control": "private, no-store", "referrer-policy": "no-referrer", vary: "Sec-Fetch-Dest" } });
     }
     // mode "download" always downloads; "view" opens in the browser (?dl=1 still downloads); no mode = browser decides
     const res = await streamObject(c, request, rec.key, { dl: dl || rec.mode === "download", view: rec.mode === "view" || raw, cors: true, cache, edge: true, ctx });

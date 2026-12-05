@@ -5,15 +5,17 @@ import { escHtml } from "./util.js";
 // ---------------------------------------------------------------------
 function securityPolicy(c) {
   const r2o = new URL(c.ENDPOINT).origin;
+  // Oracle (the VPS drive): uploads, previews and downloads go straight to it
+  const ora = c.ORACLE ? " " + new URL(c.ORACLE.endpoint).origin : "";
   // 'self' in media-src and frame-src: files on Zenith are played and shown from /api/read on this origin
   return [
     "default-src 'self'",
     "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob: " + r2o,
-    "media-src 'self' blob: " + r2o,
-    "frame-src 'self' blob: " + r2o,
-    "connect-src 'self' " + r2o,
+    "img-src 'self' data: blob: " + r2o + ora,
+    "media-src 'self' blob: " + r2o + ora,
+    "frame-src 'self' blob: " + r2o + ora,
+    "connect-src 'self' " + r2o + ora,
     "base-uri 'none'",
     "form-action 'none'",
     "frame-ancestors 'none'",

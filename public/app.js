@@ -262,14 +262,14 @@ function itemHtml(it, i) {
 function folderItemHtml(f, i) {
   return '<div class="item go fitem" data-f="' + i + '"><div class="main"><input type="checkbox" class="sel" disabled tabindex="-1" aria-hidden="true" style="visibility:hidden">' + tile('folder', 20) + '<div class="nm"><b title="' + esc(f.name) + '">' + esc(f.name) + '</b><small class="sub"><span>Folder</span>' + (isPublicKey(f.key) ? '<span class="badge">Public</span>' : '') + (noCacheBy(f.key) ? '<span class="badge nocache" title="Files in this folder are not kept in the edge cache">Not cached</span>' : '') + '</small></div></div><span class="sz">—</span><span class="dt"></span><span class="nt blank"></span></div>';
 }
-// ── CONNECTED DRIVES: the row of drive cards above the R2 files (Zenith, your own server). ──
+// ── CONNECTED DRIVES: the row of drive cards above the R2 files (Zenith, your own server; Oracle, the VPS). ──
 // Shown at the top level of R2 only; clicking a card opens that drive like a folder. Pieces that belong together:
 //   public/index.html  <section id="folderSec"> with <div id="folders" class="folders">
 //   public/style.css   .folders, .fcard, .f-top rules
 //   public/app.js      driveHtml() below, renderDrives() and the $('#folders') click handler
 // data-drive = index into DRIVES.
 function driveHtml(d, i) {
-  return '<div class="fcard drive" data-drive="' + i + '" role="button" tabindex="0" title="Open ' + esc(d.label) + '"><div class="f-top">' + tile('server', 22) + '</div><b>' + esc(d.label) + '</b><small>Direct server path, CLI at u.bunnxr.com/local</small></div>';
+  return '<div class="fcard drive" data-drive="' + i + '" role="button" tabindex="0" title="Open ' + esc(d.label) + '"><div class="f-top">' + tile('server', 22) + '</div><b>' + esc(d.label) + '</b><small>' + esc(d.note || 'Your own server') + '</small></div>';
 }
 function renderDrives() {
   const show = !S.kind && !S.prefix && DRIVES.length > 0;

@@ -18,29 +18,41 @@
 import { HttpError, validKey, isInternal, typeOf } from "../util.js";
 import { r2Driver } from "./r2.js";
 import { zenithDriver, zenithPartUrl, verifyZenithPart, ZENITH_ROOT, ZENITH_MAX_PART } from "./zenith.js";
+import { oracleDriver, oraclePresign, ORACLE_ROOT } from "./oracle.js";
 
 const made = new WeakMap(); // drivers per config object (one config per request)
 function drivers(c) {
   let d = made.get(c);
-  if (!d) { d = { r2: r2Driver(c), zenith: c.ZENITH ? zenithDriver(c) : null }; made.set(c, d); }
+  if (!d) { d = { r2: r2Driver(c), zenith: c.ZENITH ? zenithDriver(c) : null, oracle: c.ORACLE ? oracleDriver(c) : null }; made.set(c, d); }
   return d;
 }
 
+// The drives other than R2: their path prefix, and the secrets each needs
+const ROOTS = [
+  { id: "zenith", root: ZENITH_ROOT, label: "Zenith", secrets: "ZENITH_ENDPOINT, ZENITH_BUCKET, ZENITH_KEY and ZENITH_SECRET" },
+  { id: "oracle", root: ORACLE_ROOT, label: "Oracle", secrets: "ORACLE_ENDPOINT, ORACLE_BUCKET, ORACLE_KEY and ORACLE_SECRET" },
+];
+const rootOf = (path) => (typeof path === "string" && ROOTS.find((r) => path.startsWith(r.root))) || null;
+
 // path -> { d: driver, key: the driver's own key }
 export function resolve(c, path) {
-  if (typeof path === "string" && path.startsWith(ZENITH_ROOT)) {
-    const z = drivers(c).zenith;
-    if (!z) throw new HttpError(503, "Zenith is not set up: the ZENITH_ENDPOINT, ZENITH_BUCKET, ZENITH_KEY and ZENITH_SECRET secrets are needed.");
-    return { d: z, key: path.slice(ZENITH_ROOT.length) };
+  const r = rootOf(path);
+  if (r) {
+    const d = drivers(c)[r.id];
+    if (!d) throw new HttpError(503, r.label + " is not set up: the " + r.secrets + " secrets are needed.");
+    return { d, key: path.slice(r.root.length) };
   }
   return { d: drivers(c).r2, key: path };
 }
-export const driveOf = (c, path) => resolve(c, path).d.id; // "r2" or "zenith"
-export const sameDrive = (a, b) => (a.startsWith(ZENITH_ROOT) ? "zenith" : "r2") === (b.startsWith(ZENITH_ROOT) ? "zenith" : "r2");
+export const driveOf = (c, path) => resolve(c, path).d.id; // "r2", "zenith" or "oracle"
+export const sameDrive = (a, b) => (rootOf(a) || { id: "r2" }).id === (rootOf(b) || { id: "r2" }).id;
 // Drives other than R2, for the web app (shown as cards next to the R2 files)
-export const extraDrives = (c) => (c.ZENITH ? [{ id: "zenith", label: "Zenith", root: ZENITH_ROOT }] : []);
+export const extraDrives = (c) => [
+  ...(c.ZENITH ? [{ id: "zenith", label: "Zenith", root: ZENITH_ROOT, note: "Direct server path, CLI at u.bunnxr.com/local" }] : []),
+  ...(c.ORACLE ? [{ id: "oracle", label: "Oracle", root: ORACLE_ROOT, note: "Oracle VPS, links load straight from it", origin: new URL(c.ORACLE.endpoint).origin }] : []),
+];
 // R2 paths that look like another drive's root are never shown or reachable as R2 files
-const shadowed = (k) => k.startsWith(ZENITH_ROOT);
+const shadowed = (k) => !!rootOf(k);
 
 export function store(c) {
   const at = (path) => resolve(c, path);
@@ -84,11 +96,14 @@ export function store(c) {
       complete: async (path, uploadId, parts) => { const { d, key } = at(path); return d.mpComplete(key, uploadId, parts); },
       abort: async (path, uploadId) => { const { d, key } = at(path); return d.mpAbort(key, uploadId); },
       partSize: (path, size) => at(path).d.partSize(size, c.CHUNK_SIZE),
-      // Where a client PUTs chunk n. R2: a presigned R2 URL. Zenith: this Worker (dataBase), at a
-      // signed URL, because nothing outside the Worker can reach Zenith.
+      // Where a client PUTs chunk n. R2: a presigned R2 URL. Oracle: a presigned URL on the VPS itself
+      // (straight there, not through Cloudflare). Zenith: this Worker (dataBase), at a signed URL,
+      // because nothing outside the Worker can reach Zenith.
       target(path, uploadId, n, dataBase) {
         const { d, key } = at(path);
-        return d.id === "r2" ? d.partUrl(key, uploadId, n) : zenithPartUrl(c, dataBase, path, uploadId, n);
+        if (d.id === "r2") return d.partUrl(key, uploadId, n);
+        if (d.id === "oracle") return oraclePresign(c, "PUT", key, { partNumber: String(n), uploadId }, c.URL_EXPIRY_SECONDS);
+        return zenithPartUrl(c, dataBase, path, uploadId, n);
       },
       verifyTarget: (path, uploadId, n, exp, sig) => verifyZenithPart(c, path, uploadId, n, exp, sig),
     },
@@ -98,13 +113,25 @@ export function store(c) {
     async openUrl(path, mode, disposition) {
       const { d, key } = at(path);
       if (d.id === "r2") return d.signedGet(key, { "response-content-disposition": disposition });
+      if (d.id === "oracle") return oraclePresign(c, "GET", key, { "response-content-disposition": disposition }, c.URL_EXPIRY_SECONDS);
       return "/api/read?key=" + encodeURIComponent(path) + (mode === "inline" ? "&inline=1" : "&dl=1");
     },
     // A direct expiring R2 link, used for share links only when PUBLIC_HOST is off
     async signedLink(path, seconds) {
       const { d, key } = at(path);
+      if (d.id === "oracle") return oraclePresign(c, "GET", key, undefined, seconds);
       if (d.id !== "r2") throw new HttpError(400, "Set PUBLIC_HOST in the config to share files from Zenith.");
       return d.signedGet(key, undefined, seconds);
+    },
+    // Oracle only: a presigned address on the VPS for a browser to load the file from directly
+    // (null for other drives). opts: { disposition, type, seconds }
+    async direct(path, { disposition, type, seconds } = {}) {
+      const { d, key } = at(path);
+      if (d.id !== "oracle") return null;
+      const q = {};
+      if (disposition) q["response-content-disposition"] = disposition;
+      if (type) q["response-content-type"] = type;
+      return oraclePresign(c, "GET", key, q, seconds || 21600);
     },
   };
 }
@@ -179,5 +206,5 @@ export function sys(c) {
   };
 }
 
-export { ZENITH_ROOT, ZENITH_MAX_PART };
+export { ZENITH_ROOT, ZENITH_MAX_PART, ORACLE_ROOT };
 export { MiB } from "./s3.js";
