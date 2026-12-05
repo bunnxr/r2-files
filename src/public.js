@@ -129,15 +129,15 @@ export const proxyRead = (c, request, key, url) => {
 //  title. The page itself is empty apart from the file, shown full size (video / audio player,
 //  image, PDF or text). The bunny logo matches public/favicon.ico and the app header.
 // ---------------------------------------------------------------------
-// The bunny (as in the shortener): deep teal on light tabs, brighter teal on dark ones; the ear twitches.
-const BUNNY_ICON = "data:image/svg+xml," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='2.5 2 35 35' fill='none' stroke='#0f766e' stroke-width='3.4' stroke-linecap='round'><style>@media (prefers-color-scheme:dark){svg{stroke:#4fd1bf}}.e{transform-box:fill-box;transform-origin:50% 100%;animation:t 7s 2.5s infinite}@keyframes t{0%,90%,100%{transform:rotate(0)}93%{transform:rotate(11deg)}96%{transform:rotate(-4deg)}}</style><path d='M15 24C9 14 11 3 16 4C20 5 19 15 19 24'/><path class='e' d='M25 24C31 14 29 3 24 4C20 5 21 15 21 24'/><rect x='9' y='24' width='22' height='11' rx='5.5'/></svg>");
+// The bunny (as in the shortener): cobalt on light tabs, lighter cobalt on dark ones; the ear twitches.
+const BUNNY_ICON = "data:image/svg+xml," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='2.5 2 35 35' fill='none' stroke='#1a37c2' stroke-width='3.4' stroke-linecap='round'><style>@media (prefers-color-scheme:dark){svg{stroke:#8191dd}}.e{transform-box:fill-box;transform-origin:50% 100%;animation:t 7s 2.5s infinite}@keyframes t{0%,90%,100%{transform:rotate(0)}93%{transform:rotate(11deg)}96%{transform:rotate(-4deg)}}</style><path d='M15 24C9 14 11 3 16 4C20 5 19 15 19 24'/><path class='e' d='M25 24C31 14 29 3 24 4C20 5 21 15 21 24'/><rect x='9' y='24' width='22' height='11' rx='5.5'/></svg>");
 const escHtml = (s) => String(s).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
 
 // Plays the bunny's ear twitch in the tab icon (Chrome / Edge don't animate tab icons themselves) by
 // swapping the icon frame by frame; same bunny, colours and timing as the app (public/app.js, tabBunny).
 const TAB_TWITCH = "(function(){var l=document.querySelector('link[rel=icon]');if(!l||matchMedia('(prefers-reduced-motion: reduce)').matches)return;" +
   "var dk=matchMedia('(prefers-color-scheme: dark)');" +
-  "function ic(a){return 'data:image/svg+xml,'+encodeURIComponent(\"<svg xmlns='http://www.w3.org/2000/svg' viewBox='2.5 2 35 35' fill='none' stroke='\"+(dk.matches?'#4fd1bf':'#0f766e')+\"' stroke-width='3.4' stroke-linecap='round'><path d='M15 24C9 14 11 3 16 4C20 5 19 15 19 24'/><path transform='rotate(\"+a+\" 25.2 24)' d='M25 24C31 14 29 3 24 4C20 5 21 15 21 24'/><rect x='9' y='24' width='22' height='11' rx='5.5'/></svg>\")}" +
+  "function ic(a){return 'data:image/svg+xml,'+encodeURIComponent(\"<svg xmlns='http://www.w3.org/2000/svg' viewBox='2.5 2 35 35' fill='none' stroke='\"+(dk.matches?'#8191dd':'#1a37c2')+\"' stroke-width='3.4' stroke-linecap='round'><path d='M15 24C9 14 11 3 16 4C20 5 19 15 19 24'/><path transform='rotate(\"+a+\" 25.2 24)' d='M25 24C31 14 29 3 24 4C20 5 21 15 21 24'/><rect x='9' y='24' width='22' height='11' rx='5.5'/></svg>\")}" +
   "var K=[[0,0],[210,11],[420,-4],[700,0]];function ang(t){for(var i=1;i<K.length;i++)if(t<=K[i][0])return K[i-1][1]+(K[i][1]-K[i-1][1])*(t-K[i-1][0])/(K[i][0]-K[i-1][0]);return 0}" +
   "function tw(){var s=performance.now();(function f(){var t=performance.now()-s;l.href=ic(ang(t).toFixed(1));if(t<700)setTimeout(f,40)})()}" +
   "l.href=ic(0);dk.addEventListener('change',function(){l.href=ic(0)});setTimeout(function lp(){tw();setTimeout(lp,3000)},1000)})();";
@@ -180,13 +180,13 @@ function viewerPage(key, cache, guard) {
   const script = '<script nonce="' + nonce + '">' + TAB_TWITCH + (guard ? 'addEventListener("contextmenu",function(e){e.preventDefault()});addEventListener("dragstart",function(e){e.preventDefault()});addEventListener("keydown",function(e){if((e.ctrlKey||e.metaKey)&&(e.key==="s"||e.key==="S"))e.preventDefault()})' : '') + '</script>';
   const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>' + n + '</title><link rel="icon" type="image/svg+xml" href="' + BUNNY_ICON + '"><link rel="alternate icon" href="/favicon.ico">' +
-    '<meta name="robots" content="noindex"><meta name="theme-color" content="#121514"><style>' +
-    'html,body{height:100%;margin:0}body{display:flex;flex-direction:column;background:#121514;color:#e9ecea;font:500 14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}' +
+    '<meta name="robots" content="noindex"><meta name="theme-color" content="#050609"><style>' +
+    'html,body{height:100%;margin:0}body{display:flex;flex-direction:column;background:#050609;color:#e6e9f2;font:500 14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}' +
     'main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}' +
     'video,img{max-width:100%;max-height:100%;display:block}iframe{width:100%;height:100%;border:0;background:#fff}' +
     'audio{width:min(420px,90vw)}' +
     (guard ? 'video,img,audio{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}img{pointer-events:none}' : '') +
-    (pdf ? '#pdf{width:100%;height:100%;overflow:auto;-webkit-overflow-scrolling:touch;background:#2b2f2d}#pdf .pg{width:min(calc(100% - 16px),900px);margin:8px auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}#pdf canvas{display:block;width:100%;height:100%;-webkit-touch-callout:none}' : '') +
+    (pdf ? '#pdf{width:100%;height:100%;overflow:auto;-webkit-overflow-scrolling:touch;background:#0e1118}#pdf .pg{width:min(calc(100% - 16px),900px);margin:8px auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}#pdf canvas{display:block;width:100%;height:100%;-webkit-touch-callout:none}' : '') +
     '</style>' + script + '</head><body><main>' + body + '</main>' + (pdf ? '<script type="module" nonce="' + nonce + '">' + PDF_IOS + '</script>' : '') + '</body></html>';
   return new Response(html, { headers: {
     "content-type": "text/html; charset=utf-8", "cache-control": guard ? "private, no-store" : cache, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",

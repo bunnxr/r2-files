@@ -40,7 +40,7 @@ const CONFIG = {
 
   // ---- Look and feel
   SITE_TITLE: "r2 by bunnxr",           // shown in the header and browser tab
-  ACCENT: "#0f766e",                // accent colour (hex): buttons, links, highlights
+  ACCENT: "#1a37c2",                // accent colour (hex): buttons, links, highlights
   DEFAULT_VIEW: "list",             // "list" (table) or "grid" (cards); the visitor's choice is remembered
 
   // ---- Optional extra protection (leave empty to skip)

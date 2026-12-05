@@ -1630,7 +1630,7 @@ async function openNew(x, y) { const a = await showMenu('Create or upload', newR
   const link = document.querySelector('link[rel="icon"]');
   if (!link || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const dark = matchMedia('(prefers-color-scheme: dark)');
-  const icon = (a) => 'data:image/svg+xml,' + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='2.5 2 35 35' fill='none' stroke='" + (dark.matches ? '#4fd1bf' : '#0f766e') + "' stroke-width='3.4' stroke-linecap='round'><path d='M15 24C9 14 11 3 16 4C20 5 19 15 19 24'/><path transform='rotate(" + a + " 25.2 24)' d='M25 24C31 14 29 3 24 4C20 5 21 15 21 24'/><rect x='9' y='24' width='22' height='11' rx='5.5'/></svg>");
+  const icon = (a) => 'data:image/svg+xml,' + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='2.5 2 35 35' fill='none' stroke='" + (dark.matches ? '#8191dd' : '#1a37c2') + "' stroke-width='3.4' stroke-linecap='round'><path d='M15 24C9 14 11 3 16 4C20 5 19 15 19 24'/><path transform='rotate(" + a + " 25.2 24)' d='M25 24C31 14 29 3 24 4C20 5 21 15 21 24'/><rect x='9' y='24' width='22' height='11' rx='5.5'/></svg>");
   const keys = [[0, 0], [210, 11], [420, -4], [700, 0]]; // [ms, degrees]
   const angle = (t) => { for (let i = 1; i < keys.length; i++) if (t <= keys[i][0]) { const [t0, a0] = keys[i - 1], [t1, a1] = keys[i]; return a0 + (a1 - a0) * (t - t0) / (t1 - t0); } return 0; };
   const twitch = () => { const start = performance.now(); const tick = () => { const t = performance.now() - start; link.href = icon(angle(t).toFixed(1)); if (t < 700) setTimeout(tick, 40); }; tick(); };
@@ -2057,23 +2057,15 @@ async function openEdge(it) {
   catch (e) { if (st.isConnected) st.textContent = e.message; }
 }
 
-/* ---------- Settings (the gear, top right): theme, and the edge cache ----------
-   Theme: "light" (default) or "dark" (OLED black), kept in this browser (localStorage "fm-theme");
-   public/theme.js applies it before the page paints. Edge cache: saved in the bucket
-   (.system/edge-cache.json), so it applies to every viewer of shared links. */
+/* ---------- Settings (the gear, top right): the edge cache ----------
+   Saved in the bucket (.system/edge-cache.json), so it applies to every viewer of shared links.
+   (There is no theme setting: the app is dark only, in the portfolio's colours.) */
 const SETS = { edge: null, busy: false };
 $('#setBtn').innerHTML = ico('gear', 20);
-function setTheme(t) {
-  document.documentElement.dataset.theme = t;
-  ls.set('fm-theme', t);
-  const m = document.querySelector('meta[name=theme-color]');
-  if (m) m.content = t === 'dark' ? '#000000' : '#fbf8f3';
-}
 function renderSettings() {
-  const t = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light', e = SETS.edge;
+  const e = SETS.edge;
   const seg = (name, val, label, on) => '<button type="button" data-s="' + name + '" data-v="' + val + '" aria-pressed="' + on + '"' + (SETS.busy && name === 'edge' ? ' disabled' : '') + '>' + label + '</button>';
-  let h = '<p class="setlbl">Theme</p><div class="seg2" role="group" aria-label="Theme">' + seg('theme', 'light', 'Light', t === 'light') + seg('theme', 'dark', 'Dark', t === 'dark') + '</div>';
-  h += '<p class="setlbl">Edge cache for shared links</p>';
+  let h = '<p class="setlbl">Edge cache for shared links</p>';
   if (!e) h += '<p class="sethelp">Loading…</p>';
   else {
     const sizes = [32, 64, 128, 256, 512].map((mb) => mb * MiB);
@@ -2105,7 +2097,6 @@ $('#setMenu').addEventListener('click', (e) => {
   const b = e.target.closest('[data-s]');
   if (e.target.closest('.setlink')) { setMenu(false); return; }
   if (!b || b.disabled) return;
-  if (b.dataset.s === 'theme') { setTheme(b.dataset.v); renderSettings(); return; }
   if (b.dataset.s === 'edge' && SETS.edge && (b.dataset.v === 'on') !== SETS.edge.on) saveEdge({ on: b.dataset.v === 'on' }, b.dataset.v === 'on' ? 'Edge cache on' : 'Edge cache off');
 });
 $('#setMenu').addEventListener('change', (e) => { if (e.target.id === 'setMax') saveEdge({ max: Number(e.target.value) }, 'Files up to ' + fmt(Number(e.target.value)) + ' are cached'); });
