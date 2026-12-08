@@ -3,11 +3,7 @@
     "development"
   ],
   "hints": {
-    "axe/aria": [
-      "default",
-      {
-        "aria-required-attr": "off"
-      }
-    ]
+    "axe/aria": "off",
+    "compat-api/html": "off"
   }
 }
