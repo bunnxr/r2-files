@@ -557,24 +557,24 @@ b,strong{font-weight:600}
    overrides the older light values above one by one. Cobalt (--accent) is for fills, borders and
    rings; text in the accent colour uses the lighter --accent-text, since cobalt is too dark to read
    on black. --accent is !important because app.js may set the configured accent inline. ---- */
-[data-theme=dark]{--accent:#1a37c2!important;--accent-text:#8191dd;--bg:#050609;--card:#050609;--text:#e6e9f2;--muted:#8b93a7;--border:#1c2030;--hover:#080c1f;--zebra:transparent;--shadow:none;--danger:#e5484d;--overlay:rgba(5,6,9,.75);--fill:#0e1118;--line:transparent;--sel:#0b143d;--tint:#0a1132;--track:#161a26;color-scheme:dark}
+[data-theme=dark]{--accent:#1a37c2!important;--accent-text:#8191dd;--bg:#242424;--card:#242424;--text:#e6e9f2;--muted:#8b93a7;--border:#3a3a3a;--hover:#2e2e2e;--zebra:transparent;--shadow:none;--danger:#e5484d;--overlay:rgba(36,36,36,.75);--fill:#2a2a2a;--line:transparent;--sel:#0b143d;--tint:#0a1132;--track:#333333;color-scheme:dark}
 [data-theme=dark] body{background:var(--bg)}
 [data-theme=dark] .btn:hover,[data-theme=dark] .tools select:hover,[data-theme=dark] .nav a.on,[data-theme=dark] .selbar,[data-theme=dark] .zdrop.on,[data-theme=dark] .lk-acts .btn:hover{background:var(--tint)}
 [data-theme=dark] .btn.primary,[data-theme=dark] #btnSelect.on,[data-theme=dark] .fab,[data-theme=dark] .newbtn:hover{color:#fff}
 [data-theme=dark] .newbtn{color:var(--accent-text)!important}
-[data-theme=dark] .meter{background:#161a26}
+[data-theme=dark] .meter{background:#333333}
 [data-theme=dark] .tile,[data-theme=dark] .tile.fold{color:#e6e9f2}
-[data-theme=dark] .tile.sk{background:#0e1118}
+[data-theme=dark] .tile.sk{background:#2a2a2a}
 [data-theme=dark] .lk-row:hover{background:var(--hover)}
 [data-theme=dark] .pill.active{background:#0d2a1a;color:#4ade80}
-[data-theme=dark] .pill.expired{background:#141826;color:#8b93a7}
+[data-theme=dark] .pill.expired{background:#2e2e2e;color:#8b93a7}
 [data-theme=dark] .pill.broken{background:#331210;color:#ff8a80}
-[data-theme=dark] .upcard .field.mono{box-shadow:0 0 0 1px #2a3048}
-[data-theme=dark] .up-row{border-top-color:#1c2030}
-[data-theme=dark] .sw{background:#2a3048}
-[data-theme=dark] .sh-type .btn.on{background:color-mix(in srgb,var(--accent) 22%,#050609)}
-[data-theme=dark] .ctx,[data-theme=dark] .toast,[data-theme=dark] .uploads,[data-theme=dark] .job,[data-theme=dark] .setmenu{border:1px solid #1c2030;box-shadow:none}
-[data-theme=dark] .seg2 button[aria-pressed=true]{background:#1c2030;box-shadow:none}
+[data-theme=dark] .upcard .field.mono{box-shadow:0 0 0 1px #404040}
+[data-theme=dark] .up-row{border-top-color:#3a3a3a}
+[data-theme=dark] .sw{background:#404040}
+[data-theme=dark] .sh-type .btn.on{background:color-mix(in srgb,var(--accent) 22%,#242424)}
+[data-theme=dark] .ctx,[data-theme=dark] .toast,[data-theme=dark] .uploads,[data-theme=dark] .job,[data-theme=dark] .setmenu{border:1px solid #3a3a3a;box-shadow:none}
+[data-theme=dark] .seg2 button[aria-pressed=true]{background:#3a3a3a;box-shadow:none}
 [data-theme=dark] .ec-st.ok,[data-theme=dark] .ec-res.ok{color:#4ade80}
 [data-theme=dark] .ec-via.pre{color:#fbbf24}
 [data-theme=dark] .fab{box-shadow:none}

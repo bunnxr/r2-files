@@ -177,13 +177,13 @@ function viewerPage(key, cache, guard) {
   const script = '<script nonce="' + nonce + '">' + TAB_TWITCH + (guard ? 'addEventListener("contextmenu",function(e){e.preventDefault()});addEventListener("dragstart",function(e){e.preventDefault()});addEventListener("keydown",function(e){if((e.ctrlKey||e.metaKey)&&(e.key==="s"||e.key==="S"))e.preventDefault()})' : '') + '</script>';
   const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>' + n + '</title><link rel="icon" type="image/svg+xml" href="' + BUNNY_ICON + '"><link rel="alternate icon" href="/favicon.ico">' +
-    '<meta name="robots" content="noindex"><meta name="theme-color" content="#050609"><style>' +
-    'html,body{height:100%;margin:0}body{display:flex;flex-direction:column;background:#050609;color:#e6e9f2;font:500 14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}' +
+    '<meta name="robots" content="noindex"><meta name="theme-color" content="#242424"><style>' +
+    'html,body{height:100%;margin:0}body{display:flex;flex-direction:column;background:#242424;color:#e6e9f2;font:500 14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}' +
     'main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}' +
     'video,img{max-width:100%;max-height:100%;display:block}iframe{width:100%;height:100%;border:0;background:#fff}' +
     'audio{width:min(420px,90vw)}' +
     (guard ? 'video,img,audio{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}img{pointer-events:none}' : '') +
-    (pdf ? '#pdf{width:100%;height:100%;overflow:auto;-webkit-overflow-scrolling:touch;background:#0e1118}#pdf .pg{width:min(calc(100% - 16px),900px);margin:8px auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}#pdf canvas{display:block;width:100%;height:100%;-webkit-touch-callout:none}' : '') +
+    (pdf ? '#pdf{width:100%;height:100%;overflow:auto;-webkit-overflow-scrolling:touch;background:#2a2a2a}#pdf .pg{width:min(calc(100% - 16px),900px);margin:8px auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}#pdf canvas{display:block;width:100%;height:100%;-webkit-touch-callout:none}' : '') +
     '</style>' + script + '</head><body><main>' + body + '</main>' + (pdf ? '<script type="module" nonce="' + nonce + '">' + PDF_IOS + '</script>' : '') + '</body></html>';
   return new Response(html, { headers: {
     "content-type": "text/html; charset=utf-8", "cache-control": guard ? "private, no-store" : cache, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
@@ -268,11 +268,11 @@ function downloadPage(key, size, type) {
   const data = "const NAME=" + JSON.stringify(name).replace(/</g, "\\u003c") + ",SIZE=" + size + ",TYPE=" + JSON.stringify(type || "").replace(/</g, "\\u003c") + ",PIECE=" + PIECE + ",CONN=8;";
   const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>' + n + '</title><link rel="icon" type="image/svg+xml" href="' + BUNNY_ICON + '"><link rel="alternate icon" href="/favicon.ico">' +
-    '<meta name="robots" content="noindex"><meta name="theme-color" content="#050609"><style>' +
-    'html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#050609;color:#e6e9f2;font:500 15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:16px;box-sizing:border-box}' +
+    '<meta name="robots" content="noindex"><meta name="theme-color" content="#242424"><style>' +
+    'html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#242424;color:#e6e9f2;font:500 15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:16px;box-sizing:border-box}' +
     'main{width:min(440px,100%);text-align:center}h1{font-size:18px;font-weight:650;margin:14px 0 4px;word-break:break-word}.sz{margin:0 0 22px;color:#9aa3b8}' +
     'button{width:100%;height:48px;border:0;border-radius:999px;background:#1a37c2;color:#fff;font:600 16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointer}button:disabled{opacity:.75;cursor:default}button:not(:disabled):hover{filter:brightness(1.12)}' +
-    '#bar{height:6px;border-radius:99px;background:#1c2030;margin:18px 0 10px;overflow:hidden}#fill{height:100%;width:0;background:#8191dd;transition:width .25s}' +
+    '#bar{height:6px;border-radius:99px;background:#3a3a3a;margin:18px 0 10px;overflow:hidden}#fill{height:100%;width:0;background:#8191dd;transition:width .25s}' +
     '#st{min-height:20px;margin:0;color:#9aa3b8;font-size:13px;font-variant-numeric:tabular-nums}a{display:inline-block;margin-top:18px;color:#8191dd;font-size:13px;text-decoration:none}a:hover{text-decoration:underline}' +
     '</style><script nonce="' + nonce + '">' + TAB_TWITCH + '</script></head><body><main>' + BUNNY_SVG +
     '<h1>' + n + '</h1><p class="sz">' + fmtSize(size) + '</p>' +
